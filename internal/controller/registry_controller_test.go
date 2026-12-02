@@ -28,6 +28,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	cmv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmmetav1 "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -140,6 +141,12 @@ var _ = Describe("Registry Controller", func() {
 				NamespacedName: typeNamespacedName,
 			})
 			Expect(err).NotTo(HaveOccurred())
+
+			By("Checking that the internal CA keeps its private key on renewal")
+			caCertificate := &cmv1.Certificate{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: RNA_CA_NAME, Namespace: "my-namespace"}, caCertificate)).To(Succeed())
+			Expect(caCertificate.Spec.PrivateKey).NotTo(BeNil())
+			Expect(caCertificate.Spec.PrivateKey.RotationPolicy).To(Equal(cmv1.RotationPolicyNever))
 			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
 			// Example: If you expect a certain status condition after reconciliation, verify it here.
 		})
