@@ -149,12 +149,7 @@ func (r *RegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	r.ChangeNamespace(ctx, *registry.Spec.Namespace)
 
 	// 4. Reconcile the Registry Node Agent generic infrastructure resources
-	//
-	// mTLSCAsHash contains the hash of the mTLS CA certificate(s) used when uploading ISO files.
-	// This hash is added as a annotation on each Registry-Node-Agent pods to ensure
-	// that the mTLS CA certificate(s) is(are) accurate(s).
-	var mTLSCAsHash string
-	if err := r.reconcileRNACoreResources(ctx, registry, &mTLSCAsHash); err != nil {
+	if err := r.reconcileRNACoreResources(ctx, registry); err != nil {
 		registry.SetAvailable(false)
 		registry.SetReady(false)
 		registry.Status.ReadyAgentReplicas = ptr.To(0)
@@ -214,7 +209,7 @@ func (r *RegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		registry.SetReady(false)
 		return ctrl.Result{}, err
 	}
-	nbAgentsAvailable, err = r.reconcileRNAPerNodeResources(ctx, registry, matchingNodes, mTLSCAsHash)
+	nbAgentsAvailable, err = r.reconcileRNAPerNodeResources(ctx, registry, matchingNodes)
 	if err != nil {
 		registry.SetAvailable(false)
 		registry.SetReady(false)
@@ -307,7 +302,7 @@ func (r *RegistryReconciler) handleFinalizerAndDeletion(ctx context.Context, reg
 	return nil, true
 }
 
-func (r *RegistryReconciler) reconcileRNACoreResources(ctx context.Context, registry *metalk8sv1alpha1.Registry, mTLSCAsHash *string) (err error) {
+func (r *RegistryReconciler) reconcileRNACoreResources(ctx context.Context, registry *metalk8sv1alpha1.Registry) (err error) {
 	err = r.ReconcileRNAGenericResources(ctx, registry)
 	if err != nil {
 		return fmt.Errorf("error reconciling Registry Node Agent generic resources: %w", err)
@@ -323,7 +318,7 @@ func (r *RegistryReconciler) reconcileRNACoreResources(ctx context.Context, regi
 		return fmt.Errorf("error deploying Registry Node Agent CA issuer: %w", err)
 	}
 
-	err = r.ReconcileRNAExternalClientCACertificate(ctx, *registry.Spec.Namespace, registry, mTLSCAsHash)
+	err = r.ReconcileRNAExternalClientCACertificate(ctx, *registry.Spec.Namespace, registry)
 	if err != nil {
 		return fmt.Errorf("error deploying Registry Node Agent external client CA certificate: %w", err)
 	}
@@ -362,7 +357,7 @@ func (r *RegistryReconciler) reconcileRSPerNodeResources(ctx context.Context, re
 	return nbServersAvailable, nil
 }
 
-func (r *RegistryReconciler) reconcileRNAPerNodeResources(ctx context.Context, registry *metalk8sv1alpha1.Registry, matchingNodes *corev1.NodeList, mTLSCAsHash string) (int, error) {
+func (r *RegistryReconciler) reconcileRNAPerNodeResources(ctx context.Context, registry *metalk8sv1alpha1.Registry, matchingNodes *corev1.NodeList) (int, error) {
 	nbAgentsAvailable := 0
 
 	for _, node := range matchingNodes.Items {
@@ -374,7 +369,7 @@ func (r *RegistryReconciler) reconcileRNAPerNodeResources(ctx context.Context, r
 				break
 			}
 		}
-		if err := r.ReconcileRNAStatefulSet(ctx, *registry.Spec.Namespace, node.Name, mTLSCAsHash, registry); err != nil {
+		if err := r.ReconcileRNAStatefulSet(ctx, *registry.Spec.Namespace, node.Name, registry); err != nil {
 			return nbAgentsAvailable, fmt.Errorf("error deploying Registry Node Agent StatefulSet for node %s: %w", node.Name, err)
 		}
 		if err := r.ReconcileRNAService(ctx, *registry.Spec.Namespace, node.Name, registry); err != nil {
