@@ -255,6 +255,48 @@ env:
         key: endpoint
 ```
 
+## Operations
+
+### Rotate the internal node agent CA key
+
+The node agents use an internal CA to talk to each other: the Certificate
+`metalk8s-registry-node-agent-ca` (Secret `rna-ca-cert`, valid 1 year). This CA
+keeps the same private key when cert-manager renews it, so the internal leaf
+certificates `rna-internal-server-<node>` and `rna-internal-client-<node>` stay
+valid.
+
+To change this key (for example after a leak), do it by hand. Transfers between
+nodes (port 5002) fail until all steps are done. Set `NS` to `spec.namespace`
+(default: `metalk8s-registry-system`).
+
+```sh
+# 1. Delete the CA Secret: cert-manager issues the CA again with a new key.
+kubectl -n "$NS" delete secret rna-ca-cert
+kubectl -n "$NS" wait secret rna-ca-cert --for=create --timeout=2m
+
+# 2. Issue all internal leaf certificates again with the new CA.
+kubectl -n "$NS" get certificate --no-headers -o custom-columns=:metadata.name \
+  | grep '^rna-internal-' | xargs cmctl renew -n "$NS"
+
+# 3. Check: each internal Secret must show "new CA".
+CA=$(kubectl -n "$NS" get secret rna-ca-cert -o jsonpath='{.data.tls\.crt}')
+for s in $(kubectl -n "$NS" get secret --no-headers -o custom-columns=:metadata.name | grep '^rna-internal-'); do
+  [ "$(kubectl -n "$NS" get secret "$s" -o jsonpath='{.data.ca\.crt}')" = "$CA" ] \
+    && echo "$s: new CA" || echo "$s: old CA, wait and check again"
+done
+```
+
+Without `cmctl`, delete the `rna-internal-*` Secrets instead: cert-manager
+issues them again.
+
+Notes:
+
+- `cmctl renew` on the CA is not enough: it keeps the same key. A change of
+  `spec.privateKey.rotationPolicy` does not work either: the operator sets it
+  back to `Never`.
+- The `rna-external-*` certificates and the CA of
+  `spec.agent.certificateIssuerRef` are not part of this procedure.
+
 ## Metrics
 
 The operator exposes business metrics on its metrics endpoint (HTTPS, port

@@ -303,7 +303,8 @@ func (r *RegistryReconciler) reconcileRNAServiceMonitors(ctx context.Context, re
 	return nil
 }
 
-// ReconcileRNACACertificate reconciles a 1-year self-signed CA certificate to sign TLS Certificate for internal server
+// ReconcileRNACACertificate reconciles the 1-year self-signed CA that signs the internal node agent certificates.
+// The CA keeps its private key on renewal, so leaf certificates signed before the renewal stay valid.
 func (r *RegistryReconciler) ReconcileRNACACertificate(ctx context.Context, registryNamespace string, registry *metalk8sv1alpha1.Registry) error {
 	registryNodeAgentCACertificate := &cmv1.Certificate{
 		ObjectMeta: metav1.ObjectMeta{
@@ -328,6 +329,9 @@ func (r *RegistryReconciler) ReconcileRNACACertificate(ctx context.Context, regi
 		}
 		registryNodeAgentCACertificate.Spec.CommonName = RNA_CA_NAME
 		registryNodeAgentCACertificate.Spec.Duration = &metav1.Duration{Duration: 365 * 24 * time.Hour}
+		registryNodeAgentCACertificate.Spec.PrivateKey = &cmv1.CertificatePrivateKey{
+			RotationPolicy: cmv1.RotationPolicyNever,
+		}
 		registryNodeAgentCACertificate.Spec.Usages = []cmv1.KeyUsage{
 			cmv1.UsageCertSign,
 			cmv1.UsageCRLSign,
