@@ -18,8 +18,6 @@ package integration
 
 import (
 	"context"
-	"fmt"
-	"hash/fnv"
 	"os"
 	"strings"
 	"time"
@@ -41,17 +39,11 @@ import (
 	"k8s.io/utils/ptr"
 
 	metalk8sv1alpha1 "github.com/scality/metalk8s-registry-operator/api/v1alpha1"
-	controller "github.com/scality/metalk8s-registry-operator/internal/controller"
 )
 
-// mtlsCAHash mirrors the operator's getHash32Name helper (an FNV-32a hash
-// rendered as a zero-padded hex string) so the test can independently compute
-// the expected mTLS CA hash from the CA secret contents.
-func mtlsCAHash(data []byte) string {
-	hasher := fnv.New32a()
-	_, _ = hasher.Write(data)
-	return fmt.Sprintf("%08x", hasher.Sum32())
-}
+// legacyMTLSCAHashAnnotation is the annotation that restarted the node agent pods
+// when the mTLS CA changed. The node agent now reloads the CA file instead.
+const legacyMTLSCAHashAnnotation = "registry.metalk8s.scality.com/mtls-ca-hash"
 
 // nolint:dupl
 var _ = Describe("Registry Controller", func() {
@@ -1814,14 +1806,14 @@ var _ = Describe("Registry Controller", func() {
 	})
 
 	Context("When reconciling a registry using an mTLS CA secret", func() {
-		It("adds the mTLS CA hash as an annotation on the node agent pod template", func() {
-			resourceName := "test-mtls-ca-hash"
-			namespace := "test-mtls-ca-hash"
+		It("copies the mTLS CA to the node agent and follows its rotation without a pod restart", func() {
+			resourceName := "test-mtls-ca-copy"
+			namespace := "test-mtls-ca-copy"
 
 			By("creating a node matching the registry selector")
 			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
-				Name:   "mtls-hash-node",
-				Labels: map[string]string{"registry": "mtls-ca-hash"},
+				Name:   "mtls-ca-copy-node",
+				Labels: map[string]string{"registry": "mtls-ca-copy"},
 			}}
 			Expect(k8sClient.Create(ctx, node)).To(Succeed())
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, node) })
@@ -1834,7 +1826,7 @@ var _ = Describe("Registry Controller", func() {
 					ArchivesPath:  ptr.To("/srv/scality/metalk8s/archives"),
 					SolutionsPath: ptr.To("/srv/scality/metalk8s/solutions"),
 					Namespace:     ptr.To(namespace),
-					NodeSelector:  map[string]string{"registry": "mtls-ca-hash"},
+					NodeSelector:  map[string]string{"registry": "mtls-ca-copy"},
 					Server: metalk8sv1alpha1.RegistryServerSpec{
 						CertificateIssuerRef: cmmetav1.IssuerReference{
 							Name: "registry-server-issuer",
@@ -1861,21 +1853,17 @@ var _ = Describe("Registry Controller", func() {
 			Eventually(func(g Gomega) {
 				updated := &metalk8sv1alpha1.Registry{}
 				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, updated)).To(Succeed())
-				g.Expect(updated.Status.SelectedNodes).To(ConsistOf("mtls-hash-node"))
+				g.Expect(updated.Status.SelectedNodes).To(ConsistOf("mtls-ca-copy-node"))
 			}, timeout, interval).Should(Succeed())
 
-			expectedHash := mtlsCAHash([]byte("dummy-ca-cert"))
+			stsName := types.NamespacedName{Name: "metalk8s-registry-node-agent-mtls-ca-copy-node", Namespace: namespace}
+			externalClientCAName := types.NamespacedName{Name: "rna-external-client", Namespace: namespace}
 
-			By("checking the node agent StatefulSet pod template carries the mTLS CA hash annotation")
+			By("checking the node agent StatefulSet pod template has no mTLS CA hash annotation")
 			rnaSts := &appsv1.StatefulSet{}
 			Eventually(func(g Gomega) {
-				g.Expect(k8sClient.Get(ctx, types.NamespacedName{
-					Name:      "metalk8s-registry-node-agent-mtls-hash-node",
-					Namespace: namespace,
-				}, rnaSts)).To(Succeed())
-				g.Expect(rnaSts.Spec.Template.Annotations).To(
-					HaveKeyWithValue(controller.MTLS_CA_HASH_ANNOTATION_KEY, expectedHash),
-				)
+				g.Expect(k8sClient.Get(ctx, stsName, rnaSts)).To(Succeed())
+				g.Expect(rnaSts.Spec.Template.Annotations).NotTo(HaveKey(legacyMTLSCAHashAnnotation))
 			}, timeout, interval).Should(Succeed())
 
 			By("checking a drifted node agent StatefulSet is restored from the base manifest")
@@ -1884,24 +1872,20 @@ var _ = Describe("Registry Controller", func() {
 			rnaSts.Spec.Template.Spec.Containers[0].Args = expectedArgs[:len(expectedArgs)-1]
 			Expect(k8sClient.Update(ctx, rnaSts)).To(Succeed())
 			Eventually(func(g Gomega) {
-				g.Expect(k8sClient.Get(ctx, types.NamespacedName{
-					Name:      "metalk8s-registry-node-agent-mtls-hash-node",
-					Namespace: namespace,
-				}, rnaSts)).To(Succeed())
+				g.Expect(k8sClient.Get(ctx, stsName, rnaSts)).To(Succeed())
 				g.Expect(rnaSts.Spec.Template.Spec.Containers[0].Args).To(Equal(expectedArgs))
 			}, timeout, interval).Should(Succeed())
 
-			By("checking the copied external client CA secret shares the same hash annotation")
+			By("checking the external client CA secret holds a copy of the mTLS CA")
 			externalClientCASecret := &corev1.Secret{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name:      "rna-external-client",
-				Namespace: namespace,
-			}, externalClientCASecret)).To(Succeed())
-			Expect(externalClientCASecret.Annotations).To(
-				HaveKeyWithValue(controller.MTLS_CA_HASH_ANNOTATION_KEY, expectedHash),
-			)
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, externalClientCAName, externalClientCASecret)).To(Succeed())
+				g.Expect(externalClientCASecret.Data).To(HaveKeyWithValue("ca.crt", []byte("dummy-ca-cert")))
+				g.Expect(externalClientCASecret.Annotations).NotTo(HaveKey(legacyMTLSCAHashAnnotation))
+			}, timeout, interval).Should(Succeed())
 
-			By("updating the mTLS CA secret and checking the annotation hash changes")
+			By("rotating the mTLS CA secret")
+			generation := rnaSts.Generation
 			caSecret := &corev1.Secret{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{
 				Name:      "registry-agent-mtls-ca",
@@ -1910,24 +1894,24 @@ var _ = Describe("Registry Controller", func() {
 			caSecret.Data["ca.crt"] = []byte("rotated-ca-cert")
 			Expect(k8sClient.Update(ctx, caSecret)).To(Succeed())
 
-			rotatedHash := mtlsCAHash([]byte("rotated-ca-cert"))
-			Expect(rotatedHash).NotTo(Equal(expectedHash))
-
-			By("checking the node agent StatefulSet picks up the rotated CA hash")
+			By("checking the external client CA secret follows the rotation")
 			Eventually(func(g Gomega) {
-				g.Expect(k8sClient.Get(ctx, types.NamespacedName{
-					Name:      "metalk8s-registry-node-agent-mtls-hash-node",
-					Namespace: namespace,
-				}, rnaSts)).To(Succeed())
-				g.Expect(rnaSts.Spec.Template.Annotations).To(
-					HaveKeyWithValue(controller.MTLS_CA_HASH_ANNOTATION_KEY, rotatedHash),
-				)
+				g.Expect(k8sClient.Get(ctx, externalClientCAName, externalClientCASecret)).To(Succeed())
+				g.Expect(externalClientCASecret.Data).To(HaveKeyWithValue("ca.crt", []byte("rotated-ca-cert")))
 			}, timeout, interval).Should(Succeed())
+
+			// The node agent reloads the CA file, so its pods must not be restarted.
+			By("checking the node agent StatefulSet is not changed by the rotation")
+			Consistently(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, stsName, rnaSts)).To(Succeed())
+				g.Expect(rnaSts.Generation).To(Equal(generation))
+				g.Expect(rnaSts.Spec.Template.Annotations).NotTo(HaveKey(legacyMTLSCAHashAnnotation))
+			}, 3*time.Second, interval).Should(Succeed())
 		})
 	})
 
 	Context("When a registry changes its mTLS CASecretRef", func() {
-		It("follows rotations of the new CA secret and ignores the previous one", func() {
+		It("copies the new CA secret, follows its rotations and ignores the previous one", func() {
 			resourceName := "test-mtls-ca-change"
 			namespace := "test-mtls-ca-change"
 
@@ -1981,34 +1965,22 @@ var _ = Describe("Registry Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(func() { deleteResource(ctx, k8sClient, resource) })
 
-			By("waiting for the registry to become available on the original CA hash")
-			stsName := types.NamespacedName{
-				Name:      "metalk8s-registry-node-agent-mtls-ca-change-node",
-				Namespace: namespace,
+			externalClientCAName := types.NamespacedName{Name: "rna-external-client", Namespace: namespace}
+			externalClientCASecret := &corev1.Secret{}
+			expectExternalClientCA := func(caCert string) func(g Gomega) {
+				return func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, externalClientCAName, externalClientCASecret)).To(Succeed())
+					g.Expect(externalClientCASecret.Data).To(HaveKeyWithValue("ca.crt", []byte(caCert)))
+				}
 			}
-			rnaSts := &appsv1.StatefulSet{}
-			originalHash := mtlsCAHash([]byte("dummy-ca-cert"))
-			Eventually(func(g Gomega) {
-				g.Expect(k8sClient.Get(ctx, stsName, rnaSts)).To(Succeed())
-				g.Expect(rnaSts.Spec.Template.Annotations).To(
-					HaveKeyWithValue(controller.MTLS_CA_HASH_ANNOTATION_KEY, originalHash),
-				)
-			}, timeout, interval).Should(Succeed())
+
+			By("waiting for the external client CA secret to hold the original CA")
+			Eventually(expectExternalClientCA("dummy-ca-cert"), timeout, interval).Should(Succeed())
 
 			By("switching the registry's CASecretRef to the new CA secret")
 			_, err = controllerutil.CreateOrUpdate(ctx, k8sClient, resource, mutate("registry-agent-mtls-ca-new"))
 			Expect(err).NotTo(HaveOccurred())
-
-			newHash := mtlsCAHash([]byte("new-ca-cert"))
-			Expect(newHash).NotTo(Equal(originalHash))
-
-			By("checking the node agent StatefulSet picks up the new CA secret's hash")
-			Eventually(func(g Gomega) {
-				g.Expect(k8sClient.Get(ctx, stsName, rnaSts)).To(Succeed())
-				g.Expect(rnaSts.Spec.Template.Annotations).To(
-					HaveKeyWithValue(controller.MTLS_CA_HASH_ANNOTATION_KEY, newHash),
-				)
-			}, timeout, interval).Should(Succeed())
+			Eventually(expectExternalClientCA("new-ca-cert"), timeout, interval).Should(Succeed())
 
 			By("rotating the new CA secret and checking the registry follows it")
 			Expect(k8sClient.Get(ctx, types.NamespacedName{
@@ -2017,14 +1989,7 @@ var _ = Describe("Registry Controller", func() {
 			}, newCASecret)).To(Succeed())
 			newCASecret.Data["ca.crt"] = []byte("new-ca-cert-rotated")
 			Expect(k8sClient.Update(ctx, newCASecret)).To(Succeed())
-
-			rotatedNewHash := mtlsCAHash([]byte("new-ca-cert-rotated"))
-			Eventually(func(g Gomega) {
-				g.Expect(k8sClient.Get(ctx, stsName, rnaSts)).To(Succeed())
-				g.Expect(rnaSts.Spec.Template.Annotations).To(
-					HaveKeyWithValue(controller.MTLS_CA_HASH_ANNOTATION_KEY, rotatedNewHash),
-				)
-			}, timeout, interval).Should(Succeed())
+			Eventually(expectExternalClientCA("new-ca-cert-rotated"), timeout, interval).Should(Succeed())
 
 			By("rotating the original CA secret and checking the registry stays on the new one")
 			originalCASecret := &corev1.Secret{}
@@ -2034,20 +1999,15 @@ var _ = Describe("Registry Controller", func() {
 			}, originalCASecret)).To(Succeed())
 			originalCASecret.Data["ca.crt"] = []byte("dummy-ca-cert-rotated")
 			Expect(k8sClient.Update(ctx, originalCASecret)).To(Succeed())
+			Consistently(expectExternalClientCA("new-ca-cert-rotated"), 3*time.Second, interval).Should(Succeed())
 
-			// The registry no longer references the original CA secret, so its
-			// StatefulSet must remain on the new CA hash and never adopt the
-			// original secret's rotated hash.
-			staleHash := mtlsCAHash([]byte("dummy-ca-cert-rotated"))
-			Consistently(func(g Gomega) {
-				g.Expect(k8sClient.Get(ctx, stsName, rnaSts)).To(Succeed())
-				g.Expect(rnaSts.Spec.Template.Annotations).To(
-					HaveKeyWithValue(controller.MTLS_CA_HASH_ANNOTATION_KEY, rotatedNewHash),
-				)
-				g.Expect(rnaSts.Spec.Template.Annotations).NotTo(
-					HaveKeyWithValue(controller.MTLS_CA_HASH_ANNOTATION_KEY, staleHash),
-				)
-			}, 3*time.Second, interval).Should(Succeed())
+			By("checking the node agent StatefulSet pod template has no mTLS CA hash annotation")
+			rnaSts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Name:      "metalk8s-registry-node-agent-mtls-ca-change-node",
+				Namespace: namespace,
+			}, rnaSts)).To(Succeed())
+			Expect(rnaSts.Spec.Template.Annotations).NotTo(HaveKey(legacyMTLSCAHashAnnotation))
 		})
 	})
 
