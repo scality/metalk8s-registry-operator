@@ -195,6 +195,11 @@ the same namespace) with:
 | `registries.conf` | containers/image mirror config (one `[[registry]]` block per `spec.registries[].prefix`) |
 | `ca.crt` | CA to trust the internal registry TLS |
 
+It also renders a Secret of the same name, with the single key `ca.crt` (same
+CA). Some consumers only read a CA from a Secret, such as Flux (see below). An existing Secret
+of that name that the MirrorConfig does not own is never overwritten: `Ready`
+turns False with reason `SecretConflict` until it is removed or renamed.
+
 The spec includes:
 
 | Field | Description |
@@ -207,7 +212,7 @@ The Status includes:
 |-------|-------------|
 | `status.caSecretRef` | Secret the registry CA was read from |
 | `status.observedRegistries` | Prefixes rendered into the ConfigMap |
-| `status.conditions` | `Ready` is True once the registry is ready and the ConfigMap is rendered. Nothing is rendered while the registry is not ready; an already rendered ConfigMap is kept as-is if the registry degrades |
+| `status.conditions` | `Ready` is True once the registry is ready and the ConfigMap and Secret are rendered. Nothing is rendered while the registry is not ready; an already rendered ConfigMap and Secret are kept as-is if the registry degrades |
 
 **Consuming the ConfigMap**
 
@@ -253,6 +258,28 @@ env:
       configMapKeyRef:
         name: <mirrorconfig-name>
         key: endpoint
+```
+
+**Consuming the Secret from a Flux `OCIRepository`**
+
+Flux does not read `registries.conf`: point `url` at the mirror endpoint with a
+path-based reference (`<endpoint>/<registry>/<repository>`), and reference the
+Secret in `certSecretRef`. The `OCIRepository` must live in the MirrorConfig's
+namespace.
+
+```yaml
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: my-artifact
+  namespace: <mirrorconfig-namespace>
+spec:
+  interval: 5m
+  url: oci://metalk8s-registry-server.metalk8s-registry.svc:5000/ghcr.io/my-org/my-artifact
+  ref:
+    tag: 1.0.0
+  certSecretRef:
+    name: <mirrorconfig-name>
 ```
 
 ## Operations
@@ -310,7 +337,7 @@ All metrics are gauges.
 | `registry_node_process_available` | `registry`, `node`, `process` | 1 if the process (`server` or `agent`) is available on the selected node, 0 if not |
 | `registry_selected_nodes` | `registry` | Number of nodes selected for the Registry (`status.selectedNodes`). This is the number of expected replicas |
 | `registry_soa_served_replicas` | `name`, `solution_name`, `solution_version` | Number of NodeSolutionArchives in Served status (`status.servedReplicas`). `name` is the name of the SolutionArchive object; `solution_name` and `solution_version` come from `spec.name` and `spec.version` |
-| `registry_mirrorconfig_ready` | `mirrorconfig_namespace`, `name`, `reason` | 1 if the `Ready` condition is True, 0 if not. `reason` is the reason of the condition (`ConfigMapRendered`, `RegistryNotReady` or `MultipleRegistries`), or `Unknown` when the MirrorConfig has no `Ready` condition yet |
+| `registry_mirrorconfig_ready` | `mirrorconfig_namespace`, `name`, `reason` | 1 if the `Ready` condition is True, 0 if not. `reason` is the reason of the condition (`ConfigMapRendered`, `SecretConflict`, `RegistryNotReady` or `MultipleRegistries`), or `Unknown` when the MirrorConfig has no `Ready` condition yet |
 
 Example alert expressions:
 

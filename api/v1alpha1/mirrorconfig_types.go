@@ -27,6 +27,7 @@ const (
 	MirrorConfigReasonConfigMapRendered  = "ConfigMapRendered"
 	MirrorConfigReasonRegistryNotReady   = "RegistryNotReady"
 	MirrorConfigReasonMultipleRegistries = "MultipleRegistries"
+	MirrorConfigReasonSecretConflict     = "SecretConflict"
 )
 
 type MirrorRegistry struct {

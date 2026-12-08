@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -42,6 +43,10 @@ const (
 	MIRROR_REGISTRIES_CONF_KEY = "registries.conf"
 )
 
+// errSecretNotControlled is returned when the CA Secret name is taken by a
+// Secret this MirrorConfig does not control.
+var errSecretNotControlled = errors.New("secret exists and is not controlled by this MirrorConfig")
+
 // MirrorConfigReconciler reconciles a MirrorConfig object
 type MirrorConfigReconciler struct {
 	client.Client
@@ -52,11 +57,11 @@ type MirrorConfigReconciler struct {
 // +kubebuilder:rbac:groups=metalk8s.scality.com,resources=mirrorconfigs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=metalk8s.scality.com,resources=mirrorconfigs/finalizers,verbs=update
 // +kubebuilder:rbac:groups=metalk8s.scality.com,resources=registries,verbs=get;list;watch
-// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile renders the per-namespace mirror ConfigMap (endpoint,
-// registries.conf, ca.crt) for the MirrorConfig.
+// registries.conf, ca.crt) and CA Secret (ca.crt) for the MirrorConfig.
 func (r *MirrorConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	log.Info("Reconcile MirrorConfig")
@@ -134,10 +139,43 @@ func (r *MirrorConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("error reconciling mirror ConfigMap: %w", err)
 	}
-
+	// Set now: the status must match the rendered ConfigMap even if the Secret step stops.
 	mirrorConfig.Status.CASecretRef = &corev1.SecretReference{Name: caSecretName, Namespace: registryNamespace}
 	mirrorConfig.Status.ObservedRegistries = prefixes
-	mirrorConfig.SetReady(true, metalk8sv1alpha1.MirrorConfigReasonConfigMapRendered, "The mirror ConfigMap has been generated.")
+
+	// Flux OCIRepository reads its CA only from a Secret (spec.certSecretRef).
+	caSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      mirrorConfig.Name,
+			Namespace: mirrorConfig.Namespace,
+		},
+	}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, caSecret, func() error {
+		// Never take over an existing Secret: its data would be overwritten.
+		if !caSecret.CreationTimestamp.IsZero() && !metav1.IsControlledBy(caSecret, mirrorConfig) {
+			return errSecretNotControlled
+		}
+		if err := controllerutil.SetControllerReference(mirrorConfig, caSecret, r.Scheme); err != nil {
+			return err
+		}
+		caSecret.SetLabels(map[string]string{
+			MANAGED_BY_LABEL_KEY: MANAGED_BY_LABEL_VALUE,
+		})
+		caSecret.Data = map[string][]byte{
+			MIRROR_CA_KEY: []byte(caCrt),
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, errSecretNotControlled) {
+			mirrorConfig.SetReady(false, metalk8sv1alpha1.MirrorConfigReasonSecretConflict,
+				fmt.Sprintf("Secret %s already exists and is not managed by this MirrorConfig.", caSecret.Name))
+			// The user must fix it: the same-name Secret watch requeues once they do.
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("error reconciling mirror CA Secret: %w", err)
+	}
+
+	mirrorConfig.SetReady(true, metalk8sv1alpha1.MirrorConfigReasonConfigMapRendered, "The mirror ConfigMap and CA Secret have been generated.")
 
 	return ctrl.Result{}, nil
 }
@@ -160,9 +198,9 @@ func allMirrorConfigs(c client.Client) func(ctx context.Context, obj client.Obje
 	}
 }
 
-// mirrorConfigsUsingCASecret requeues the MirrorConfigs whose CA was read from
-// the given Secret, per status.caSecretRef.
-func (r *MirrorConfigReconciler) mirrorConfigsUsingCASecret(ctx context.Context, obj client.Object) []reconcile.Request {
+// mirrorConfigsForSecret requeues the MirrorConfigs whose CA was read from the
+// given Secret, per status.caSecretRef, and the MirrorConfig named like it.
+func (r *MirrorConfigReconciler) mirrorConfigsForSecret(ctx context.Context, obj client.Object) []reconcile.Request {
 	result := []reconcile.Request{}
 	mirrorConfigList := &metalk8sv1alpha1.MirrorConfigList{}
 	if err := r.List(ctx, mirrorConfigList); err != nil {
@@ -170,8 +208,11 @@ func (r *MirrorConfigReconciler) mirrorConfigsUsingCASecret(ctx context.Context,
 		return result
 	}
 	for _, mirrorConfig := range mirrorConfigList.Items {
+		// A Secret named like the MirrorConfig may block it (SecretConflict).
+		sameName := mirrorConfig.Name == obj.GetName() && mirrorConfig.Namespace == obj.GetNamespace()
 		caSecretRef := mirrorConfig.Status.CASecretRef
-		if caSecretRef == nil || caSecretRef.Name != obj.GetName() || caSecretRef.Namespace != obj.GetNamespace() {
+		usesCA := caSecretRef != nil && caSecretRef.Name == obj.GetName() && caSecretRef.Namespace == obj.GetNamespace()
+		if !sameName && !usesCA {
 			continue
 		}
 		result = append(result, reconcile.Request{
@@ -186,8 +227,9 @@ func (r *MirrorConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&metalk8sv1alpha1.MirrorConfig{}).
 		Owns(&corev1.ConfigMap{}).
+		Owns(&corev1.Secret{}).
 		Watches(&metalk8sv1alpha1.Registry{}, handler.EnqueueRequestsFromMapFunc(allMirrorConfigs(r.Client))).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mirrorConfigsUsingCASecret)).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mirrorConfigsForSecret)).
 		Named("mirrorconfig").
 		Complete(r)
 }
