@@ -303,9 +303,14 @@ func (r *RegistryReconciler) handleFinalizerAndDeletion(ctx context.Context, reg
 }
 
 func (r *RegistryReconciler) reconcileRNACoreResources(ctx context.Context, registry *metalk8sv1alpha1.Registry) (err error) {
-	err = r.ReconcileRNAGenericResources(ctx, registry)
+	err = r.ReconcileGenericResources(ctx, registry, r.RNA)
 	if err != nil {
 		return fmt.Errorf("error reconciling Registry Node Agent generic resources: %w", err)
+	}
+
+	err = r.reconcileServiceMonitors(ctx, registry, r.RNA)
+	if err != nil {
+		return fmt.Errorf("error reconciling Registry Node Agent ServiceMonitors: %w", err)
 	}
 
 	err = r.ReconcileRNACACertificate(ctx, *registry.Spec.Namespace, registry)
