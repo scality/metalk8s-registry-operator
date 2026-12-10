@@ -66,6 +66,9 @@ var _ = Describe("SolutionArchive Controller", func() {
 		registryServerManifests, err := os.ReadFile("../../charts/registry-server.yaml")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(registryServer.LoadManifests(registryServerManifests)).To(Succeed())
+		registryServerMetricsManifests, err := os.ReadFile("../../charts/registry-server-metrics.yaml")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(registryServerMetrics.LoadManifests(registryServerMetricsManifests)).To(Succeed())
 
 		By("creating the namespace and CA secret required by the Registry")
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: secretNamespace}}
@@ -135,8 +138,10 @@ var _ = Describe("SolutionArchive Controller", func() {
 		// Wait for the registry resource to be deleted
 		time.Sleep(1 * time.Second)
 
-		By("flushing the registry node agent resources")
+		By("flushing the registry node agent and registry server resources")
 		registryNodeAgent.Flush()
+		registryServer.Flush()
+		registryServerMetrics.Flush()
 	})
 
 	Context("When reconciling a new resource without selected nodes on registry", func() {

@@ -53,12 +53,16 @@ var _ = Describe("MirrorConfig Controller", func() {
 		registryServerManifests, err := os.ReadFile("../../charts/registry-server.yaml")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(registryServer.LoadManifests(registryServerManifests)).To(Succeed())
+		registryServerMetricsManifests, err := os.ReadFile("../../charts/registry-server-metrics.yaml")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(registryServerMetrics.LoadManifests(registryServerMetricsManifests)).To(Succeed())
 	})
 
 	AfterEach(func() {
 		By("flushing the registry components")
 		registryNodeAgent.Flush()
 		registryServer.Flush()
+		registryServerMetrics.Flush()
 	})
 
 	Context("When reconciling a MirrorConfig with a Registry deployed", func() {

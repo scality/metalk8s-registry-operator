@@ -1,0 +1,70 @@
+---
+# Applied only when monitoring is enabled: the metrics listener checks scrape
+# tokens (TokenReview, SubjectAccessReview) as this ServiceAccount
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  labels:
+    app.kubernetes.io/name: metalk8s-registry-server
+  name: metalk8s-registry-server
+  namespace: metalk8s-registry
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/name: metalk8s-registry-server
+  name: metalk8s-registry-server-metrics-auth-role
+rules:
+- apiGroups:
+  - authentication.k8s.io
+  resources:
+  - tokenreviews
+  verbs:
+  - create
+- apiGroups:
+  - authorization.k8s.io
+  resources:
+  - subjectaccessreviews
+  verbs:
+  - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: metalk8s-registry-server
+  name: metalk8s-registry-server-metrics-auth-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: metalk8s-registry-server-metrics-auth-role
+subjects:
+- kind: ServiceAccount
+  name: metalk8s-registry-server
+  namespace: metalk8s-registry
+---
+# The operator sets the CA Secret to the one of a node
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  labels:
+    app.kubernetes.io/name: metalk8s-registry-server
+  name: metalk8s-registry-server-metrics-monitor
+  namespace: metalk8s-registry
+spec:
+  endpoints:
+  - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    path: /metrics
+    port: metrics
+    scheme: https
+    tlsConfig:
+      ca:
+        secret:
+          key: ca.crt
+          name: rs-external-server
+      # Targets are node IPs: verify the Service name, in every node certificate
+      serverName: metalk8s-registry-server.metalk8s-registry.svc
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: metalk8s-registry-server

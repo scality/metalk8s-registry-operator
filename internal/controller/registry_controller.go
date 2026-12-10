@@ -65,6 +65,8 @@ type RegistryReconciler struct {
 	Scheme *runtime.Scheme
 	RNA    *utils.RegistryComponent
 	RS     *utils.RegistryComponent
+	// RSMetrics is only deployed when monitoring is enabled
+	RSMetrics *utils.RegistryComponent
 
 	// A Registry is unique in a cluster (enforced by the validating webhook), so we
 	// only ever need to track a single one. mTLSCASecret is the reference to the mTLS
@@ -145,7 +147,7 @@ func (r *RegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
-	// 3. Change Namespace into Registry-Node-Agent manifest
+	// 3. Change Namespace into Registry-Node-Agent and Registry-Server manifests
 	r.ChangeNamespace(ctx, *registry.Spec.Namespace)
 
 	// 4. Reconcile the Registry Node Agent generic infrastructure resources
@@ -167,6 +169,15 @@ func (r *RegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, fmt.Errorf("error reconciling Registry Server Service: %w", err)
 	}
 	registry.Status.ClusterIP = clusterIP
+
+	// Before the Registry Server pods, which run as its ServiceAccount
+	if registry.IsMonitoringEnabled() {
+		if err := r.ReconcileGenericResources(ctx, registry, r.RSMetrics); err != nil {
+			registry.SetAvailable(false)
+			registry.SetReady(false)
+			return ctrl.Result{}, fmt.Errorf("error reconciling Registry Server metrics resources: %w", err)
+		}
+	}
 
 	// 5. List all nodes matching the nodeSelector
 	matchingNodes := &corev1.NodeList{}
@@ -199,6 +210,9 @@ func (r *RegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if _, err := r.ReconcileContainerdMirrorSyncDaemonSet(ctx, *registry.Spec.Namespace, registry); err != nil {
 			return ctrl.Result{}, fmt.Errorf("error reconciling containerd mirror sync DaemonSet: %w", err)
 		}
+		if err := r.reconcileRSMetrics(ctx, registry); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -223,6 +237,13 @@ func (r *RegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	serverReady, nbServersReady, err = r.cleanupUnusedRSResources(ctx, registry)
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// After the per-node certificates, whose CA the ServiceMonitor trusts
+	if err := r.reconcileRSMetrics(ctx, registry); err != nil {
+		registry.SetAvailable(false)
+		registry.SetReady(false)
 		return ctrl.Result{}, err
 	}
 
@@ -308,7 +329,7 @@ func (r *RegistryReconciler) reconcileRNACoreResources(ctx context.Context, regi
 		return fmt.Errorf("error reconciling Registry Node Agent generic resources: %w", err)
 	}
 
-	err = r.reconcileServiceMonitors(ctx, registry, r.RNA)
+	err = r.reconcileServiceMonitors(ctx, registry, r.RNA, nil)
 	if err != nil {
 		return fmt.Errorf("error reconciling Registry Node Agent ServiceMonitors: %w", err)
 	}
