@@ -34,7 +34,7 @@ import (
 
 var _ = Describe("MirrorConfig Controller", func() {
 	Context("When reconciling with multiple Registries", func() {
-		It("marks the MirrorConfig not ready and renders no ConfigMap", func() {
+		It("marks the MirrorConfig not ready and renders no ConfigMap nor Secret", func() {
 			ctx := context.Background()
 
 			By("creating two Registries (no validation webhook in this suite)")
@@ -81,6 +81,8 @@ var _ = Describe("MirrorConfig Controller", func() {
 			Expect(updated.Status.Conditions[0].Status).To(Equal(metav1.ConditionFalse))
 
 			err := k8sClient.Get(ctx, types.NamespacedName{Name: mirrorConfig.Name, Namespace: mirrorConfig.Namespace}, &corev1.ConfigMap{})
+			Expect(errors.IsNotFound(err)).To(BeTrue())
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: mirrorConfig.Name, Namespace: mirrorConfig.Namespace}, &corev1.Secret{})
 			Expect(errors.IsNotFound(err)).To(BeTrue())
 		})
 	})
@@ -145,11 +147,13 @@ var _ = Describe("MirrorConfig Controller", func() {
 
 			err := k8sClient.Get(ctx, types.NamespacedName{Name: mirrorConfig.Name, Namespace: mirrorConfig.Namespace}, &corev1.ConfigMap{})
 			Expect(errors.IsNotFound(err)).To(BeTrue())
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: mirrorConfig.Name, Namespace: mirrorConfig.Namespace}, &corev1.Secret{})
+			Expect(errors.IsNotFound(err)).To(BeTrue())
 		})
 	})
 
 	Context("When reconciling without any Registry", func() {
-		It("marks the MirrorConfig not ready and renders no ConfigMap", func() {
+		It("marks the MirrorConfig not ready and renders no ConfigMap nor Secret", func() {
 			ctx := context.Background()
 
 			registryList := &metalk8sv1alpha1.RegistryList{}
@@ -190,6 +194,8 @@ var _ = Describe("MirrorConfig Controller", func() {
 			Expect(updated.Status.Conditions[0].Reason).To(Equal("RegistryNotReady"))
 
 			err := k8sClient.Get(ctx, types.NamespacedName{Name: mirrorConfig.Name, Namespace: mirrorConfig.Namespace}, &corev1.ConfigMap{})
+			Expect(errors.IsNotFound(err)).To(BeTrue())
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: mirrorConfig.Name, Namespace: mirrorConfig.Namespace}, &corev1.Secret{})
 			Expect(errors.IsNotFound(err)).To(BeTrue())
 		})
 	})
