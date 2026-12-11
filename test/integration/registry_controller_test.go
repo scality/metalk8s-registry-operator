@@ -33,6 +33,7 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -66,6 +67,9 @@ var _ = Describe("Registry Controller", func() {
 		registryServerManifests, err := os.ReadFile("../../charts/registry-server.yaml")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(registryServer.LoadManifests(registryServerManifests)).To(Succeed())
+		registryServerMetricsManifests, err := os.ReadFile("../../charts/registry-server-metrics.yaml")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(registryServerMetrics.LoadManifests(registryServerMetricsManifests)).To(Succeed())
 
 		By("creating the namespace and CA secret required by the Registry")
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: secretNamespace}}
@@ -88,8 +92,10 @@ var _ = Describe("Registry Controller", func() {
 		}
 		Expect(k8sClient.Delete(ctx, caSecret)).To(Succeed())
 
-		By("flushing the registry node agent resources")
+		By("flushing the registry node agent and registry server resources")
 		registryNodeAgent.Flush()
+		registryServer.Flush()
+		registryServerMetrics.Flush()
 	})
 
 	Context("When reconciling a new resource without selected nodes on registry", func() {
@@ -556,6 +562,28 @@ var _ = Describe("Registry Controller", func() {
 			Expect(rsStatefulSet.Spec.Template.Spec.Containers[0].Env).To(
 				ContainElement(corev1.EnvVar{Name: "HTTP_ADDR", Value: "10.0.0.3:5000"}),
 			)
+
+			By("checking the registry server metrics listener is off while monitoring is disabled")
+			Expect(rsStatefulSet.Spec.Template.Spec.Containers[0].Env).To(ContainElements(
+				corev1.EnvVar{Name: "METRICS_ADDR", Value: "0"},
+				corev1.EnvVar{Name: "REGISTRY_NAME", Value: "node-3"},
+			))
+			Expect(rsStatefulSet.Spec.Template.Spec.Containers[0].Ports).NotTo(ContainElement(HaveField("Name", "metrics")))
+			Expect(rsService.Spec.Ports).NotTo(ContainElement(HaveField("Name", "metrics")))
+
+			By("checking the registry server has no token nor metrics permissions while monitoring is disabled")
+			Expect(rsStatefulSet.Spec.Template.Spec.ServiceAccountName).To(Equal("default"))
+			Expect(rsStatefulSet.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+				Name:      "metalk8s-registry-server",
+				Namespace: "namespace-test-2",
+			}, &corev1.ServiceAccount{}))).To(BeTrue())
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+				Name: "metalk8s-registry-server-metrics-auth-rolebinding",
+			}, &rbacv1.ClusterRoleBinding{}))).To(BeTrue())
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+				Name: "metalk8s-registry-server-metrics-auth-role",
+			}, &rbacv1.ClusterRole{}))).To(BeTrue())
 
 			By("waiting for the containerd mirror sync status")
 			Eventually(func(g Gomega) {
@@ -2147,6 +2175,175 @@ var _ = Describe("Registry Controller", func() {
 				}, &monitoringv1.ServiceMonitor{})
 				return errors.IsNotFound(err)
 			}, 2*time.Second, interval).Should(BeTrue())
+		})
+
+		It("adds the registry server ServiceMonitor once its CA is issued, deletes it when monitoring is off", func() {
+			resourceName := "test-rs-service-monitor"
+			namespace := "namespace-rs-service-monitor"
+			serviceMonitorName := types.NamespacedName{
+				Name:      "metalk8s-registry-server-metrics-monitor",
+				Namespace: namespace,
+			}
+
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Name:   "rs-monitor-node",
+				Labels: map[string]string{"registry": "rs-service-monitor"},
+			}}
+			Expect(k8sClient.Create(ctx, node)).To(Succeed())
+			node.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.3.1"}}
+			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, node) })
+
+			resource := &metalk8sv1alpha1.Registry{ObjectMeta: metav1.ObjectMeta{Name: resourceName}}
+			_, err := controllerutil.CreateOrUpdate(ctx, k8sClient, resource, func() error {
+				resource.Spec = metalk8sv1alpha1.RegistrySpec{
+					LogLevel:      ptr.To("info"),
+					ArchivesPath:  ptr.To("/srv/scality/metalk8s/archives"),
+					SolutionsPath: ptr.To("/srv/scality/metalk8s/solutions"),
+					Namespace:     ptr.To(namespace),
+					NodeSelector:  map[string]string{"registry": "rs-service-monitor"},
+					Monitoring: &metalk8sv1alpha1.MonitoringSpec{
+						Enabled:          true,
+						PrometheusLabels: map[string]string{"release": "kube-prometheus-stack"},
+					},
+					Server: metalk8sv1alpha1.RegistryServerSpec{
+						CertificateIssuerRef: cmmetav1.IssuerReference{
+							Name: "registry-server-issuer",
+							Kind: "ClusterIssuer",
+						},
+					},
+					Agent: metalk8sv1alpha1.RegistryNodeAgentSpec{
+						Authentication: metalk8sv1alpha1.AuthenticationSpec{
+							MTLS: metalk8sv1alpha1.MTLSAuthenticationSpec{
+								CASecretRef: corev1.SecretReference{
+									Name:      "registry-agent-mtls-ca",
+									Namespace: secretNamespace,
+								},
+							},
+						},
+					},
+				}
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() { deleteResource(ctx, k8sClient, resource) })
+
+			rsStatefulSetName := types.NamespacedName{Name: "metalk8s-registry-server-rs-monitor-node", Namespace: namespace}
+			rsServiceName := types.NamespacedName{Name: "metalk8s-registry-server", Namespace: namespace}
+
+			By("checking the registry server metrics listener binds to the node IP while monitoring is enabled")
+			Eventually(func(g Gomega) {
+				sts := &appsv1.StatefulSet{}
+				g.Expect(k8sClient.Get(ctx, rsStatefulSetName, sts)).To(Succeed())
+				g.Expect(sts.Spec.Template.Spec.Containers[0].Env).To(
+					ContainElement(corev1.EnvVar{Name: "METRICS_ADDR", Value: "10.0.3.1:5003"}),
+				)
+				g.Expect(sts.Spec.Template.Spec.Containers[0].Ports).To(ContainElement(SatisfyAll(
+					HaveField("Name", "metrics"),
+					HaveField("ContainerPort", int32(5003)),
+				)))
+				g.Expect(sts.Spec.Template.Spec.ServiceAccountName).To(Equal("metalk8s-registry-server"))
+				g.Expect(sts.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeTrue()))
+				svc := &corev1.Service{}
+				g.Expect(k8sClient.Get(ctx, rsServiceName, svc)).To(Succeed())
+				g.Expect(svc.Spec.Ports).To(ContainElement(SatisfyAll(
+					HaveField("Name", "metrics"),
+					HaveField("Port", int32(5003)),
+				)))
+			}, timeout, interval).Should(Succeed())
+
+			By("checking the registry server can authenticate and authorize metrics scrapes")
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Name:      "metalk8s-registry-server",
+				Namespace: namespace,
+			}, &corev1.ServiceAccount{})).To(Succeed())
+			rsMetricsAuthBinding := &rbacv1.ClusterRoleBinding{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Name: "metalk8s-registry-server-metrics-auth-rolebinding",
+			}, rsMetricsAuthBinding)).To(Succeed())
+			Expect(rsMetricsAuthBinding.RoleRef.Name).To(Equal("metalk8s-registry-server-metrics-auth-role"))
+			Expect(rsMetricsAuthBinding.Subjects).To(ConsistOf(rbacv1.Subject{
+				Kind:      "ServiceAccount",
+				Name:      "metalk8s-registry-server",
+				Namespace: namespace,
+			}))
+			rsMetricsAuthRole := &rbacv1.ClusterRole{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Name: "metalk8s-registry-server-metrics-auth-role",
+			}, rsMetricsAuthRole)).To(Succeed())
+			Expect(rsMetricsAuthRole.Rules).To(ContainElements(
+				HaveField("Resources", ConsistOf("tokenreviews")),
+				HaveField("Resources", ConsistOf("subjectaccessreviews")),
+			))
+
+			By("checking no registry server ServiceMonitor is created while the server CA is not issued")
+			Consistently(func() bool {
+				err := k8sClient.Get(ctx, serviceMonitorName, &monitoringv1.ServiceMonitor{})
+				return errors.IsNotFound(err)
+			}, 2*time.Second, interval).Should(BeTrue())
+
+			By("issuing the registry server certificate of the node (no cert-manager in envtest)")
+			Expect(k8sClient.Create(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "rs-external-server-rs-monitor-node", Namespace: namespace},
+				Data:       map[string][]byte{"ca.crt": []byte("dummy-server-ca")},
+			})).To(Succeed())
+			// The Secret is not owned by the Registry: trigger a reconciliation
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, resource)).To(Succeed())
+			resource.Spec.LogLevel = ptr.To("debug")
+			Expect(k8sClient.Update(ctx, resource)).To(Succeed())
+
+			By("checking the registry server ServiceMonitor is labelled, owned and trusts the server CA")
+			serviceMonitor := &monitoringv1.ServiceMonitor{}
+			Eventually(func() error {
+				return k8sClient.Get(ctx, serviceMonitorName, serviceMonitor)
+			}, timeout, interval).Should(Succeed())
+			Expect(metav1.IsControlledBy(serviceMonitor, resource)).To(BeTrue())
+			Expect(serviceMonitor.Labels).To(HaveKeyWithValue("release", "kube-prometheus-stack"))
+			Expect(serviceMonitor.Spec.Selector.MatchLabels).To(
+				HaveKeyWithValue("app.kubernetes.io/name", "metalk8s-registry-server"),
+			)
+			Expect(serviceMonitor.Spec.Endpoints).To(HaveLen(1))
+			Expect(serviceMonitor.Spec.Endpoints[0].Port).To(Equal("metrics"))
+			Expect(serviceMonitor.Spec.Endpoints[0].TLSConfig).NotTo(BeNil())
+			Expect(serviceMonitor.Spec.Endpoints[0].TLSConfig.CA.Secret).NotTo(BeNil())
+			Expect(serviceMonitor.Spec.Endpoints[0].TLSConfig.CA.Secret.Name).To(Equal("rs-external-server-rs-monitor-node"))
+			Expect(serviceMonitor.Spec.Endpoints[0].TLSConfig.ServerName).To(
+				HaveValue(Equal("metalk8s-registry-server." + namespace + ".svc")),
+			)
+
+			By("disabling monitoring and checking the registry server ServiceMonitor is deleted")
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName}, resource)).To(Succeed())
+			resource.Spec.Monitoring.Enabled = false
+			Expect(k8sClient.Update(ctx, resource)).To(Succeed())
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, serviceMonitorName, &monitoringv1.ServiceMonitor{})
+				return errors.IsNotFound(err)
+			}, timeout, interval).Should(BeTrue())
+
+			By("checking the registry server metrics listener, ports, token and permissions are removed")
+			Eventually(func(g Gomega) {
+				sts := &appsv1.StatefulSet{}
+				g.Expect(k8sClient.Get(ctx, rsStatefulSetName, sts)).To(Succeed())
+				g.Expect(sts.Spec.Template.Spec.Containers[0].Env).To(
+					ContainElement(corev1.EnvVar{Name: "METRICS_ADDR", Value: "0"}),
+				)
+				g.Expect(sts.Spec.Template.Spec.Containers[0].Ports).NotTo(ContainElement(HaveField("Name", "metrics")))
+				g.Expect(sts.Spec.Template.Spec.ServiceAccountName).To(Equal("default"))
+				g.Expect(sts.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+				svc := &corev1.Service{}
+				g.Expect(k8sClient.Get(ctx, rsServiceName, svc)).To(Succeed())
+				g.Expect(svc.Spec.Ports).NotTo(ContainElement(HaveField("Name", "metrics")))
+				g.Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+					Name:      "metalk8s-registry-server",
+					Namespace: namespace,
+				}, &corev1.ServiceAccount{}))).To(BeTrue())
+				g.Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+					Name: "metalk8s-registry-server-metrics-auth-rolebinding",
+				}, &rbacv1.ClusterRoleBinding{}))).To(BeTrue())
+				g.Expect(errors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+					Name: "metalk8s-registry-server-metrics-auth-role",
+				}, &rbacv1.ClusterRole{}))).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
 		})
 	})
 })

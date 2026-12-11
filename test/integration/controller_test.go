@@ -56,6 +56,8 @@ var (
 	k8sClient         client.Client
 	registryNodeAgent *utils.RegistryComponent
 	registryServer    *utils.RegistryComponent
+	// registryServerMetrics holds the Registry Server metrics manifests
+	registryServerMetrics *utils.RegistryComponent
 )
 
 func TestControllers(t *testing.T) {
@@ -124,11 +126,13 @@ var _ = BeforeSuite(func() {
 
 	registryNodeAgent = utils.NewRegistryComponent(ctx)
 	registryServer = utils.NewRegistryComponent(ctx)
+	registryServerMetrics = utils.NewRegistryComponent(ctx)
 	err = (&controller.RegistryReconciler{
-		Client: k8sManager.GetClient(),
-		Scheme: k8sClient.Scheme(),
-		RNA:    registryNodeAgent,
-		RS:     registryServer,
+		Client:    k8sManager.GetClient(),
+		Scheme:    k8sClient.Scheme(),
+		RNA:       registryNodeAgent,
+		RS:        registryServer,
+		RSMetrics: registryServerMetrics,
 	}).SetupWithManager(k8sManager)
 	Expect(err).ToNot(HaveOccurred())
 

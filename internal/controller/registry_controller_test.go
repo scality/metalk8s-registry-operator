@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	metalk8sv1alpha1 "github.com/scality/metalk8s-registry-operator/api/v1alpha1"
+	"github.com/scality/metalk8s-registry-operator/charts"
 	"github.com/scality/metalk8s-registry-operator/internal/utils"
 )
 
@@ -131,10 +132,17 @@ var _ = Describe("Registry Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(registryNodeAgent.LoadManifests(registryNodeAgentManifests)).To(Succeed())
 
+			registryServer := utils.NewRegistryComponent(ctx)
+			Expect(registryServer.LoadManifests(charts.RegistryServerManifests)).To(Succeed())
+			registryServerMetrics := utils.NewRegistryComponent(ctx)
+			Expect(registryServerMetrics.LoadManifests(charts.RegistryServerMetricsManifests)).To(Succeed())
+
 			controllerReconciler := &RegistryReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-				RNA:    registryNodeAgent,
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				RNA:       registryNodeAgent,
+				RS:        registryServer,
+				RSMetrics: registryServerMetrics,
 			}
 
 			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{

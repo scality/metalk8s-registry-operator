@@ -237,6 +237,12 @@ func main() {
 		setupLog.Error(err, "failed to load registry-server manifests")
 		os.Exit(1)
 	}
+	registryServerMetrics := utils.NewRegistryComponent(ctx)
+	err = registryServerMetrics.LoadManifests(charts.RegistryServerMetricsManifests)
+	if err != nil {
+		setupLog.Error(err, "failed to load registry-server metrics manifests")
+		os.Exit(1)
+	}
 
 	// Load registry-node-agent manifests and store in a struct
 	registryNodeAgent := utils.NewRegistryComponent(ctx)
@@ -267,10 +273,11 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.RegistryReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		RNA:    registryNodeAgent,
-		RS:     registryServer,
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		RNA:       registryNodeAgent,
+		RS:        registryServer,
+		RSMetrics: registryServerMetrics,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Registry")
 		os.Exit(1)

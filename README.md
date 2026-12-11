@@ -78,6 +78,7 @@ The spec includes:
 | `spec.server` | Registry server image and TLS certificate issuer reference |
 | `spec.agent` | Registry node agent image, TLS issuer, and mTLS authentication (CA secret ref) |
 | `spec.agent.garbageCollector.disable` | Disable the node agent garbage collector, defaults to `false`. A change restarts all agent pods. When enabled again, it removes the ISO files with no `NodeSolutionArchive` |
+| `spec.monitoring` | ServiceMonitors for the registry node agent and registry server metrics, and the registry server metrics listener. A change restarts the registry server pods. Fields: `enabled` (default false), `prometheusLabels` (labels Prometheus selects the ServiceMonitors with). Requires the ServiceMonitor CRD |
 | `spec.mirrorPropagation` | Containerd mirror config propagation: mirror ConfigMap generation and its sync DaemonSet. Fields: `enabled` (default true), `image` (file-reflector), `containerdConfigPath` (default `/etc/containerd/certs.d`), `nodeSelector`, `tolerations`, `ignorePaths` |
 
 See [config/samples/metalk8s_v1alpha1_registry.yaml](config/samples/metalk8s_v1alpha1_registry.yaml) for a full example.
@@ -350,6 +351,44 @@ registry_soa_served_replicas == 0
 
 # A MirrorConfig finds more than one Registry: this is a misconfiguration.
 registry_mirrorconfig_ready{reason="MultipleRegistries"}
+```
+
+### Registry server metrics
+
+Each registry server ([static-oci-registry](https://github.com/scality/static-oci-registry))
+can serve its HTTP metrics on the node's InternalIP, port `5003` (HTTPS, host
+network), with the same certificate as the registry port `5000`. It only
+answers callers whose token is allowed to `get` the `/metrics` non-resource URL.
+
+Everything the metrics listener needs is deployed only when
+`spec.monitoring.enabled` is true, from
+[`charts/registry-server-metrics.yaml`](charts/registry-server-metrics.yaml):
+the `metalk8s-registry-server` ServiceAccount, bound to the
+`metalk8s-registry-server-metrics-auth-role` ClusterRole to check the scrape
+tokens (TokenReview and SubjectAccessReview), and the ServiceMonitor. The
+server pods then run as this ServiceAccount, with `METRICS_ADDR` and the
+`metrics` port set. Otherwise the operator deletes these resources, and the
+pods run as the `default` ServiceAccount without a token and with
+`METRICS_ADDR` set to `0`. Toggling monitoring therefore restarts the registry
+server pods.
+
+When `spec.monitoring.enabled` is true, the operator deploys the
+`metalk8s-registry-server-metrics-monitor` ServiceMonitor, labelled with
+`spec.monitoring.prometheusLabels`. Prometheus scrapes every server pod with
+its ServiceAccount token, and checks the server certificate against the
+`ca.crt` of a per-node `rs-external-server-<node>` Secret and the
+`metalk8s-registry-server.<namespace>.svc` name. The ServiceMonitor is only
+deployed once that CA is issued.
+
+| Metric | Labels | Description |
+|--------|--------|-------------|
+| `registry_http_requests_total` | `method`, `code`, `endpoint`, `solution_name`, `solution_version`, `registry` | Counter of the OCI requests served. `registry` is the node name |
+| `registry_http_request_duration_seconds` | same as above | Histogram of the request durations |
+
+```promql
+# Error rate of the pulls, per node.
+sum by (registry) (rate(registry_http_requests_total{code=~"5.."}[5m]))
+  / sum by (registry) (rate(registry_http_requests_total[5m]))
 ```
 
 ## Building

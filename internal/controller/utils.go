@@ -62,6 +62,7 @@ const (
 	TLS_CLIENT_EXTERNAL_CERTS_NAME         = "tls-client-extern-certs"
 	RS_SERVICE_NAME                        = "metalk8s-registry-server"
 	RS_SERVER_PORT                         = 5000
+	RS_METRICS_PORT                        = 5003
 )
 
 // getHash32Name returns a 32-bit hash of the input string - hexadecimal representation
@@ -92,10 +93,11 @@ func safeNodeName(nodeName string) string {
 	return strings.TrimRight(sanitized, "-") + "-" + hash
 }
 
-// ReconcileRNAGenericResources reconciles the generic resources of the Registry Node Agent structure
-func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, registry *metalk8sv1alpha1.Registry) error {
+// ReconcileGenericResources applies the manifests of a registry component,
+// except its ServiceMonitors (see reconcileServiceMonitors).
+func (r *RegistryReconciler) ReconcileGenericResources(ctx context.Context, registry *metalk8sv1alpha1.Registry, component *utils.RegistryComponent) error {
 	/*
-	   Object type to reconcile from the Registry Node Agent structure:
+	   Object type to reconcile from the component structure:
 	   * CustomResourceDefinition
 	   * Namespace
 	   * Certificate
@@ -104,13 +106,12 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 	   * ClusterRole
 	   * RoleBinding
 	   * ClusterRoleBinding
-	   * ServiceMonitor
 	   * UnstructuredObjects
 	*/
 	log := logf.FromContext(ctx)
 	var err error
 
-	for _, crd := range r.RNA.CustomResourceDefinitions {
+	for _, crd := range component.CustomResourceDefinitions {
 		err = r.Patch(ctx, crd, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
 		if err != nil {
 			log.V(1).Info("error patching CustomResourceDefinition", "name", crd.Name)
@@ -122,7 +123,7 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 	}
 
 	// If namespace has already been created, don't try to modify it
-	for _, ns := range r.RNA.Namespaces {
+	for _, ns := range component.Namespaces {
 		err = r.Patch(ctx, ns, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
 		if err != nil {
 			log.V(1).Info("error patching Namespace", "name", ns.Name)
@@ -133,7 +134,7 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 		utils.CleanResource(ns)
 	}
 
-	for _, cert := range r.RNA.Certificates {
+	for _, cert := range component.Certificates {
 		cert.SetNamespace(*registry.Spec.Namespace)
 		if err := controllerutil.SetControllerReference(registry, cert, r.Scheme); err != nil {
 			log.V(1).Info("error setting controller reference for Certificate", "name", cert.Name)
@@ -152,7 +153,7 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 	// NOTE: the node agent webhook has one Service for all registry nodes, so
 	// an NSA admission request can reach the agent of any node, not only the
 	// target node. Read MK8S-582 before adding a check that depends on the host.
-	for _, vwc := range r.RNA.ValidatingWebhookConfigurations {
+	for _, vwc := range component.ValidatingWebhookConfigurations {
 		if err := controllerutil.SetControllerReference(registry, vwc, r.Scheme); err != nil {
 			log.V(1).Info("error setting controller reference for ValidatingWebhookConfiguration", "name", vwc.Name)
 			return err
@@ -167,7 +168,7 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 		utils.CleanResource(vwc)
 	}
 
-	for _, role := range r.RNA.Roles {
+	for _, role := range component.Roles {
 		role.SetNamespace(*registry.Spec.Namespace)
 		if err := controllerutil.SetControllerReference(registry, role, r.Scheme); err != nil {
 			log.V(1).Info("error setting controller reference for Role", "name", role.Name)
@@ -183,7 +184,7 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 		utils.CleanResource(role)
 	}
 
-	for _, clusterRole := range r.RNA.ClusterRoles {
+	for _, clusterRole := range component.ClusterRoles {
 		if err := controllerutil.SetControllerReference(registry, clusterRole, r.Scheme); err != nil {
 			log.V(1).Info("error setting controller reference for ClusterRole", "name", clusterRole.Name)
 			return err
@@ -198,7 +199,7 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 		utils.CleanResource(clusterRole)
 	}
 
-	for _, roleBinding := range r.RNA.RoleBindings {
+	for _, roleBinding := range component.RoleBindings {
 		roleBinding.SetNamespace(*registry.Spec.Namespace)
 		if err := controllerutil.SetControllerReference(registry, roleBinding, r.Scheme); err != nil {
 			log.V(1).Info("error setting controller reference for RoleBinding", "name", roleBinding.Name)
@@ -214,7 +215,7 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 		utils.CleanResource(roleBinding)
 	}
 
-	for _, clusterRoleBinding := range r.RNA.ClusterRoleBindings {
+	for _, clusterRoleBinding := range component.ClusterRoleBindings {
 		clusterRoleBinding.SetNamespace(*registry.Spec.Namespace)
 		if err := controllerutil.SetControllerReference(registry, clusterRoleBinding, r.Scheme); err != nil {
 			log.V(1).Info("error setting controller reference for ClusterRoleBinding", "name", clusterRoleBinding.Name)
@@ -230,11 +231,7 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 		utils.CleanResource(clusterRoleBinding)
 	}
 
-	if err = r.reconcileRNAServiceMonitors(ctx, registry); err != nil {
-		return err
-	}
-
-	for _, obj := range r.RNA.UnstructuredObjects {
+	for _, obj := range component.UnstructuredObjects {
 		obj.SetNamespace(*registry.Spec.Namespace)
 		if err := controllerutil.SetControllerReference(registry, obj, r.Scheme); err != nil {
 			log.V(1).Info("error setting controller reference for UnstructuredObject", "name", obj.GetName())
@@ -253,9 +250,15 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 	return nil
 }
 
-// reconcileRNAServiceMonitors applies the Registry Node Agent ServiceMonitors when monitoring is enabled
-// and the ServiceMonitor CRD is established, and deletes them when monitoring is disabled
-func (r *RegistryReconciler) reconcileRNAServiceMonitors(ctx context.Context, registry *metalk8sv1alpha1.Registry) error {
+// reconcileServiceMonitors applies the ServiceMonitors of a registry component
+// when monitoring is enabled, and deletes them otherwise.
+// customize completes each ServiceMonitor; returning false deletes it instead.
+func (r *RegistryReconciler) reconcileServiceMonitors(
+	ctx context.Context,
+	registry *metalk8sv1alpha1.Registry,
+	component *utils.RegistryComponent,
+	customize func(*monitoringv1.ServiceMonitor) bool,
+) error {
 	log := logf.FromContext(ctx)
 
 	watched, err := r.ensureServiceMonitorWatch(ctx)
@@ -263,29 +266,34 @@ func (r *RegistryReconciler) reconcileRNAServiceMonitors(ctx context.Context, re
 		return err
 	}
 	if !watched {
-		if registry.IsMonitoringEnabled() && len(r.RNA.ServiceMonitors) > 0 {
+		if registry.IsMonitoringEnabled() && len(component.ServiceMonitors) > 0 {
 			log.V(1).Info("ServiceMonitor CRD not established, skipping ServiceMonitors")
 		}
 		return nil
 	}
 
-	if !registry.IsMonitoringEnabled() {
-		for _, serviceMonitor := range r.RNA.ServiceMonitors {
+	for _, manifest := range component.ServiceMonitors {
+		serviceMonitor := manifest.DeepCopy()
+		serviceMonitor.SetNamespace(*registry.Spec.Namespace)
+
+		apply := registry.IsMonitoringEnabled()
+		if apply && customize != nil && !customize(serviceMonitor) {
+			log.V(1).Info("ServiceMonitor not complete yet, skipping it", "name", serviceMonitor.Name)
+			apply = false
+		}
+
+		if !apply {
 			obj := &monitoringv1.ServiceMonitor{ObjectMeta: metav1.ObjectMeta{
 				Name:      serviceMonitor.Name,
-				Namespace: *registry.Spec.Namespace,
+				Namespace: serviceMonitor.Namespace,
 			}}
 			if err := client.IgnoreNotFound(r.Delete(ctx, obj)); err != nil {
 				log.V(1).Info("error deleting ServiceMonitor", "name", serviceMonitor.Name)
 				return err
 			}
+			continue
 		}
-		return nil
-	}
 
-	for _, manifest := range r.RNA.ServiceMonitors {
-		serviceMonitor := manifest.DeepCopy()
-		serviceMonitor.SetNamespace(*registry.Spec.Namespace)
 		labels := serviceMonitor.GetLabels()
 		if labels == nil {
 			labels = map[string]string{}
@@ -303,6 +311,59 @@ func (r *RegistryReconciler) reconcileRNAServiceMonitors(ctx context.Context, re
 		}
 	}
 	return nil
+}
+
+// reconcileRSMetrics reconciles the Registry Server ServiceMonitor, and deletes
+// the other metrics resources when monitoring is disabled. They are applied
+// earlier, before the Registry Server pods.
+func (r *RegistryReconciler) reconcileRSMetrics(ctx context.Context, registry *metalk8sv1alpha1.Registry) error {
+	if err := r.reconcileServiceMonitors(ctx, registry, r.RSMetrics, r.rsServiceMonitorCA(ctx, registry)); err != nil {
+		return fmt.Errorf("error reconciling Registry Server ServiceMonitors: %w", err)
+	}
+	if registry.IsMonitoringEnabled() {
+		return nil
+	}
+	objects := []client.Object{}
+	for _, clusterRole := range r.RSMetrics.ClusterRoles {
+		objects = append(objects, clusterRole)
+	}
+	for _, clusterRoleBinding := range r.RSMetrics.ClusterRoleBindings {
+		objects = append(objects, clusterRoleBinding)
+	}
+	for _, obj := range r.RSMetrics.UnstructuredObjects {
+		obj.SetNamespace(*registry.Spec.Namespace)
+		objects = append(objects, obj)
+	}
+	for _, obj := range objects {
+		if err := r.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("error deleting Registry Server metrics resource %s: %w", obj.GetName(), err)
+		}
+	}
+	return nil
+}
+
+// rsServiceMonitorCA points the ServiceMonitor at the CA of a per-node server
+// certificate Secret, and holds it back until one is issued.
+func (r *RegistryReconciler) rsServiceMonitorCA(ctx context.Context, registry *metalk8sv1alpha1.Registry) func(*monitoringv1.ServiceMonitor) bool {
+	return func(serviceMonitor *monitoringv1.ServiceMonitor) bool {
+		_, caSecretName := getRegistryServerCA(ctx, r.Client, *registry.Spec.Namespace, registry.Status.SelectedNodes)
+		if caSecretName == "" {
+			return false
+		}
+		setServiceMonitorCASecret(serviceMonitor, caSecretName)
+		return true
+	}
+}
+
+// setServiceMonitorCASecret sets the CA Secret of every ServiceMonitor endpoint.
+func setServiceMonitorCASecret(serviceMonitor *monitoringv1.ServiceMonitor, secretName string) {
+	for idx := range serviceMonitor.Spec.Endpoints {
+		tlsConfig := serviceMonitor.Spec.Endpoints[idx].TLSConfig
+		if tlsConfig == nil || tlsConfig.CA.Secret == nil {
+			continue
+		}
+		tlsConfig.CA.Secret.Name = secretName
+	}
 }
 
 // ReconcileRNACACertificate reconciles the 1-year self-signed CA that signs the internal node agent certificates.
@@ -401,8 +462,15 @@ func (r *RegistryReconciler) ReconcileRNAExternalClientCACertificate(ctx context
 	return err
 }
 
-// ChangeNamespace changes the namespace of the Registry Node Agent manifests
+// ChangeNamespace changes the namespace of the Registry Node Agent and Registry Server manifests
 func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace string) {
+	changeComponentNamespace(r.RNA, namespace)
+	changeComponentNamespace(r.RS, namespace)
+	changeComponentNamespace(r.RSMetrics, namespace)
+}
+
+// changeComponentNamespace sets the namespace in the manifests of a registry component
+func changeComponentNamespace(component *utils.RegistryComponent, namespace string) {
 	/*
 	   Object type to modify Namespace:
 	   * Namespace
@@ -412,9 +480,11 @@ func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace stri
 	   * ClusterRoleBinding
 	   * ServiceMonitor
 	*/
-	r.RNA.Namespaces[0].Name = namespace
+	for _, ns := range component.Namespaces {
+		ns.Name = namespace
+	}
 
-	for _, cert := range r.RNA.Certificates {
+	for _, cert := range component.Certificates {
 		// We should find at least certificate for webhooks and metrics server
 		dnsNames := make([]string, 0, len(cert.Spec.DNSNames))
 		// Change namespace in DNSNames
@@ -430,7 +500,7 @@ func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace stri
 		cert.Spec.DNSNames = dnsNames
 	}
 
-	for _, vwc := range r.RNA.ValidatingWebhookConfigurations {
+	for _, vwc := range component.ValidatingWebhookConfigurations {
 		// Change namespace in annotations
 		annotations := map[string]string{}
 		for k, v := range vwc.GetAnnotations() {
@@ -456,7 +526,7 @@ func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace stri
 		vwc.Webhooks = webhooks
 	}
 
-	for _, roleBinding := range r.RNA.RoleBindings {
+	for _, roleBinding := range component.RoleBindings {
 		subjects := make([]rbacv1.Subject, 0, len(roleBinding.Subjects))
 		// Change namespace in subjects
 		for _, subject := range roleBinding.Subjects {
@@ -468,7 +538,7 @@ func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace stri
 		roleBinding.Subjects = subjects
 	}
 
-	for _, clusterRoleBinding := range r.RNA.ClusterRoleBindings {
+	for _, clusterRoleBinding := range component.ClusterRoleBindings {
 		subjects := make([]rbacv1.Subject, 0, len(clusterRoleBinding.Subjects))
 		// Change namespace in subjects
 		for _, subject := range clusterRoleBinding.Subjects {
@@ -480,7 +550,7 @@ func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace stri
 		clusterRoleBinding.Subjects = subjects
 	}
 
-	for _, serviceMonitor := range r.RNA.ServiceMonitors {
+	for _, serviceMonitor := range component.ServiceMonitors {
 		endpoints := make([]monitoringv1.Endpoint, 0, len(serviceMonitor.Spec.Endpoints))
 		// Change namespace in TLS server name
 		for _, endpoint := range serviceMonitor.Spec.Endpoints {
@@ -968,8 +1038,8 @@ func (r *RegistryReconciler) ReconcileRSStatefulSet(ctx context.Context, registr
 		return err
 	}
 
-	// Set Environment Variables (LOGLEVEL, HTTP_ADDR)
-	registryServerStatefulSet.setRSEnvVariables(registry, nodeIP)
+	// Set Environment Variables (LOG_LEVEL, HTTP_ADDR, METRICS_ADDR, REGISTRY_NAME)
+	registryServerStatefulSet.setRSEnvVariables(registry, nodeName, nodeIP)
 
 	return r.Patch(ctx, registryServerStatefulSet.sts, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
 }
@@ -1049,6 +1119,14 @@ func (r *RegistryReconciler) ReconcileRSService(ctx context.Context, registryNam
 				TargetPort: intstr.FromInt32(RS_SERVER_PORT),
 			},
 		}
+		if registry.IsMonitoringEnabled() {
+			registryServerService.Spec.Ports = append(registryServerService.Spec.Ports, corev1.ServicePort{
+				Name:       "metrics",
+				Port:       RS_METRICS_PORT,
+				Protocol:   corev1.ProtocolTCP,
+				TargetPort: intstr.FromInt32(RS_METRICS_PORT),
+			})
+		}
 		return nil
 	})
 	if err != nil {
@@ -1064,33 +1142,38 @@ func (cpt componentSts) setRSImageTag(registry *metalk8sv1alpha1.Registry) {
 	cpt.sts.Spec.Template.Spec.Containers[0].Image = registry.Spec.Server.Image.GetImage()
 }
 
-func (cpt componentSts) setRSEnvVariables(registry *metalk8sv1alpha1.Registry, nodeIP string) {
-	environmentMapping := make(map[string]int)
-	for id, env := range cpt.sts.Spec.Template.Spec.Containers[0].Env {
-		environmentMapping[env.Name] = id
+func (cpt componentSts) setRSEnvVariables(registry *metalk8sv1alpha1.Registry, nodeName string, nodeIP string) {
+	server := &cpt.sts.Spec.Template.Spec.Containers[0]
+
+	setEnv := func(envVar corev1.EnvVar) {
+		for idx := range server.Env {
+			if server.Env[idx].Name == envVar.Name {
+				server.Env[idx] = envVar
+				return
+			}
+		}
+		server.Env = append(server.Env, envVar)
 	}
 
-	// Change LOG_LEVEL
-	logLevel := corev1.EnvVar{
-		Name:  "LOG_LEVEL",
-		Value: *registry.Spec.LogLevel,
-	}
-	if idx, exists := environmentMapping["LOG_LEVEL"]; !exists {
-		cpt.sts.Spec.Template.Spec.Containers[0].Env = append(cpt.sts.Spec.Template.Spec.Containers[0].Env, logLevel)
-	} else {
-		cpt.sts.Spec.Template.Spec.Containers[0].Env[idx] = logLevel
-	}
-
+	setEnv(corev1.EnvVar{Name: "LOG_LEVEL", Value: *registry.Spec.LogLevel})
 	// Bind the server to the node's InternalIP only
-	httpAddr := corev1.EnvVar{
-		Name:  "HTTP_ADDR",
-		Value: fmt.Sprintf("%s:%d", nodeIP, RS_SERVER_PORT),
-	}
-	if idx, exists := environmentMapping["HTTP_ADDR"]; !exists {
-		cpt.sts.Spec.Template.Spec.Containers[0].Env = append(cpt.sts.Spec.Template.Spec.Containers[0].Env, httpAddr)
+	setEnv(corev1.EnvVar{Name: "HTTP_ADDR", Value: fmt.Sprintf("%s:%d", nodeIP, RS_SERVER_PORT)})
+	// "0" disables the metrics listener
+	if registry.IsMonitoringEnabled() {
+		setEnv(corev1.EnvVar{Name: "METRICS_ADDR", Value: fmt.Sprintf("%s:%d", nodeIP, RS_METRICS_PORT)})
+		server.Ports = append(server.Ports, corev1.ContainerPort{
+			Name:          "metrics",
+			ContainerPort: RS_METRICS_PORT,
+			Protocol:      corev1.ProtocolTCP,
+		})
+		// The token lets the metrics listener check the scrape tokens
+		cpt.sts.Spec.Template.Spec.ServiceAccountName = "metalk8s-registry-server"
+		cpt.sts.Spec.Template.Spec.AutomountServiceAccountToken = ptr.To(true)
 	} else {
-		cpt.sts.Spec.Template.Spec.Containers[0].Env[idx] = httpAddr
+		setEnv(corev1.EnvVar{Name: "METRICS_ADDR", Value: "0"})
 	}
+	// `registry` metric label, the container hostname by default
+	setEnv(corev1.EnvVar{Name: "REGISTRY_NAME", Value: nodeName})
 }
 
 func (cpt componentSts) setRSVolumes(registry *metalk8sv1alpha1.Registry, nodeName string) error {
@@ -1167,6 +1250,8 @@ func getSortedNodeNames(nodes []corev1.Node) []string {
 // certificate secrets. All per-node certs share the same issuer/CA.
 // Returns empty strings when none is available yet.
 func getRegistryServerCA(ctx context.Context, c client.Client, registryNamespace string, nodeNames []string) (string, string) {
+	log := logf.FromContext(ctx)
+	withoutCA := []string{}
 	for _, nodeName := range nodeNames {
 		secret := &corev1.Secret{}
 		secretName := fmt.Sprintf("%s-%s", RS_EXTERNAL_SERVER_CERTIFICATE_PREFIX, safeNodeName(nodeName))
@@ -1175,13 +1260,24 @@ func getRegistryServerCA(ctx context.Context, c client.Client, registryNamespace
 			Namespace: registryNamespace,
 		}, secret); err != nil {
 			if !apierrors.IsNotFound(err) {
-				logf.FromContext(ctx).Error(err, "failed to read registry server CA secret", "node", nodeName)
+				log.Error(err, "failed to read registry server CA secret", "node", nodeName)
 			}
 			continue
 		}
 		if ca, ok := secret.Data["ca.crt"]; ok && len(ca) > 0 {
 			return string(ca), secretName
 		}
+		if len(secret.Data["tls.crt"]) > 0 {
+			withoutCA = append(withoutCA, secretName)
+		}
+	}
+	// Not a transient state: the certificates are issued, but their issuer
+	// (e.g. ACME) does not provide its CA
+	if len(withoutCA) > 0 {
+		log.Info("registry server certificates have no ca.crt: no ServiceMonitor nor containerd mirror CA "+
+			"can be deployed until the certificate issuer provides its CA", "secrets", withoutCA)
+	} else {
+		log.V(1).Info("no registry server certificate issued yet")
 	}
 	return "", ""
 }

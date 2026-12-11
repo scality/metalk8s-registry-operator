@@ -17,6 +17,9 @@ spec:
         app.kubernetes.io/name: metalk8s-registry-server
     spec:
       hostNetwork: true
+      # Set to the metrics ServiceAccount by the operator when monitoring is enabled
+      serviceAccountName: default
+      automountServiceAccountToken: false
       containers:
       - name: registry-server
         env:
@@ -29,6 +32,11 @@ spec:
         - name: HTTP_TLS_CERT_FILE_PATH
           value: /certs/server/external/tls.crt
         - name: HTTP_TLS_KEY_FILE_PATH
+          value: /certs/server/external/tls.key
+        # METRICS_ADDR and the metrics port are set by the operator
+        - name: METRICS_TLS_CERT_FILE_PATH
+          value: /certs/server/external/tls.crt
+        - name: METRICS_TLS_KEY_FILE_PATH
           value: /certs/server/external/tls.key
         image: ghcr.io/scality/metalk8s-registry-server:latest
         imagePullPolicy: IfNotPresent
