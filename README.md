@@ -11,7 +11,7 @@ A Kubernetes operator that manages the registry infrastructure used to distribut
 
 The operator reconciles two Custom Resources:
 
-- **Registry** – Deploys and manages the registry stack: a **registry server** (API for listing and serving solutions) and **registry node agents** (StatefulSet that stores and serves ISO files on each node). It handles TLS (via cert-manager), mTLS for agent authentication, and placement (node selector).
+- **Registry** – Deploys and manages the registry stack: a **registry server** (API for listing and serving solutions) and **registry node agents** (StatefulSet that stores and serves ISO files on each node). It handles TLS (via cert-manager), mTLS for agent authentication, and placement (node selector). The validating webhook of the node agents uses one Service for all nodes: the agent that handles a `NodeSolutionArchive` admission request is not always the agent of the target node (see MK8S-582).
 - **SolutionArchive** – Represents a Solution Archive (ISO) and tracks its replication and serving status across registry node agents.
 
 ## Prerequisites

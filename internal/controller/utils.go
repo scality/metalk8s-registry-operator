@@ -149,6 +149,9 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 		utils.CleanResource(cert)
 	}
 
+	// NOTE: the node agent webhook has one Service for all registry nodes, so
+	// an NSA admission request can reach the agent of any node, not only the
+	// target node. Read MK8S-582 before adding a check that depends on the host.
 	for _, vwc := range r.RNA.ValidatingWebhookConfigurations {
 		if err := controllerutil.SetControllerReference(registry, vwc, r.Scheme); err != nil {
 			log.V(1).Info("error setting controller reference for ValidatingWebhookConfiguration", "name", vwc.Name)
