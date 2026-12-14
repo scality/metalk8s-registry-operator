@@ -1,7 +1,7 @@
 # Build the manager binary
 # Override BASE_IMAGE to build from another registry. Keep a digest and a Go
 # version no older than the go directive of go.mod.
-ARG BASE_IMAGE=golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+ARG BASE_IMAGE=golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 FROM ${BASE_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
