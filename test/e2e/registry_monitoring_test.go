@@ -32,37 +32,39 @@ import (
 	"github.com/scality/metalk8s-registry-operator/test/e2e/helpers"
 )
 
-// serviceMonitorAbsenceWindow is how long the RNA ServiceMonitor must stay
-// absent once the Registry has been reconciled.
+// serviceMonitorAbsenceWindow is how long the RNA and Registry Server
+// ServiceMonitors must stay absent once the Registry has been reconciled.
 const serviceMonitorAbsenceWindow = 30 * time.Second
 
-// Registry monitoring Describe: the RNA ServiceMonitor is only deployed
-// once .spec.monitoring.enabled is true.
+// Registry monitoring Describe: the RNA and Registry Server ServiceMonitors
+// are only deployed once .spec.monitoring.enabled is true.
 var _ = Describe("Registry monitoring", Ordered, func() {
 	var workers []string
 
 	BeforeAll(func() {
 		setupCleanRegistry(&workers)
+		// The Registry Server ServiceMonitor needs the CA of an issued server certificate
+		labelAndWaitForRegistry(workers, 1)
 	})
 
 	AfterAll(func() {
 		cleanupRegistryState(workers, "e2e-")
 	})
 
-	It("does not deploy the RNA ServiceMonitor when spec.monitoring is omitted", func() {
-		assertNoRNAServiceMonitor()
+	It("does not deploy the ServiceMonitors when spec.monitoring is omitted", func() {
+		assertNoServiceMonitors()
 	})
 
-	It("does not deploy the RNA ServiceMonitor when spec.monitoring.enabled is false", func() {
+	It("does not deploy the ServiceMonitors when spec.monitoring.enabled is false", func() {
 		Expect(helpers.SetRegistryMonitoring(ctx, k8sClient, &metalk8sv1alpha1.MonitoringSpec{
 			Enabled:          false,
 			PrometheusLabels: map[string]string{"release": helpers.PrometheusReleaseLabel},
 		})).To(Succeed())
 
-		assertNoRNAServiceMonitor()
+		assertNoServiceMonitors()
 	})
 
-	It("deploys the RNA ServiceMonitor when spec.monitoring.enabled is true", func() {
+	It("deploys the ServiceMonitors when spec.monitoring.enabled is true", func() {
 		Expect(helpers.SetRegistryMonitoring(ctx, k8sClient, &metalk8sv1alpha1.MonitoringSpec{
 			Enabled:          true,
 			PrometheusLabels: map[string]string{"release": helpers.PrometheusReleaseLabel},
@@ -72,19 +74,21 @@ var _ = Describe("Registry monitoring", Ordered, func() {
 			reg, err := helpers.GetRegistry(ctx, k8sClient)
 			g.Expect(err).NotTo(HaveOccurred())
 
-			sm := &monitoringv1.ServiceMonitor{}
-			g.Expect(k8sClient.Get(ctx, rnaServiceMonitorKey(), sm)).To(Succeed())
-			g.Expect(sm.Labels).To(HaveKeyWithValue("release", helpers.PrometheusReleaseLabel))
-			owner := metav1.GetControllerOf(sm)
-			g.Expect(owner).NotTo(BeNil(), "ServiceMonitor must be controlled by the Registry")
-			g.Expect(owner.UID).To(Equal(reg.UID))
+			for _, key := range serviceMonitorKeys() {
+				sm := &monitoringv1.ServiceMonitor{}
+				g.Expect(k8sClient.Get(ctx, key, sm)).To(Succeed())
+				g.Expect(sm.Labels).To(HaveKeyWithValue("release", helpers.PrometheusReleaseLabel))
+				owner := metav1.GetControllerOf(sm)
+				g.Expect(owner).NotTo(BeNil(), "ServiceMonitor %s must be controlled by the Registry", key.Name)
+				g.Expect(owner.UID).To(Equal(reg.UID))
+			}
 		}, registryReadyTimeout, statusPoll).Should(Succeed())
 	})
 })
 
-// assertNoRNAServiceMonitor waits for the Registry's current generation to
-// be reconciled, then checks the RNA ServiceMonitor stays absent.
-func assertNoRNAServiceMonitor() {
+// assertNoServiceMonitors waits for the Registry's current generation to
+// be reconciled, then checks the RNA and Registry Server ServiceMonitors stay absent.
+func assertNoServiceMonitors() {
 	By("waiting for the Registry's current generation to be reconciled")
 	Eventually(func(g Gomega) {
 		reg, err := helpers.GetRegistry(ctx, k8sClient)
@@ -94,13 +98,18 @@ func assertNoRNAServiceMonitor() {
 		g.Expect(ready.ObservedGeneration).To(Equal(reg.Generation))
 	}, registryReadyTimeout, statusPoll).Should(Succeed())
 
-	By("checking the RNA ServiceMonitor is not deployed")
+	By("checking the ServiceMonitors are not deployed")
 	Consistently(func(g Gomega) {
-		err := k8sClient.Get(ctx, rnaServiceMonitorKey(), &monitoringv1.ServiceMonitor{})
-		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected NotFound, got: %v", err)
+		for _, key := range serviceMonitorKeys() {
+			err := k8sClient.Get(ctx, key, &monitoringv1.ServiceMonitor{})
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected NotFound for %s, got: %v", key.Name, err)
+		}
 	}, serviceMonitorAbsenceWindow, statusPoll).Should(Succeed())
 }
 
-func rnaServiceMonitorKey() client.ObjectKey {
-	return client.ObjectKey{Namespace: helpers.RegistryNamespace, Name: helpers.RNAServiceMonitorName}
+func serviceMonitorKeys() []client.ObjectKey {
+	return []client.ObjectKey{
+		{Namespace: helpers.RegistryNamespace, Name: helpers.RNAServiceMonitorName},
+		{Namespace: helpers.RegistryNamespace, Name: helpers.RSServiceMonitorName},
+	}
 }

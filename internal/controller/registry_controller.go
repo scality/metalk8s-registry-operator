@@ -168,6 +168,14 @@ func (r *RegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	registry.Status.ClusterIP = clusterIP
 
+	if registry.IsMonitoringEnabled() {
+		if err := r.reconcileRSGenericResources(ctx, registry); err != nil {
+			registry.SetAvailable(false)
+			registry.SetReady(false)
+			return ctrl.Result{}, fmt.Errorf("error reconciling Registry Server metrics resources: %w", err)
+		}
+	}
+
 	// 5. List all nodes matching the nodeSelector
 	matchingNodes := &corev1.NodeList{}
 	err = r.List(ctx, matchingNodes, client.MatchingLabels(registry.Spec.NodeSelector))
@@ -199,6 +207,9 @@ func (r *RegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if _, err := r.ReconcileContainerdMirrorSyncDaemonSet(ctx, *registry.Spec.Namespace, registry); err != nil {
 			return ctrl.Result{}, fmt.Errorf("error reconciling containerd mirror sync DaemonSet: %w", err)
 		}
+		if err := r.reconcileRSMetrics(ctx, registry); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -223,6 +234,12 @@ func (r *RegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	serverReady, nbServersReady, err = r.cleanupUnusedRSResources(ctx, registry)
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if err := r.reconcileRSMetrics(ctx, registry); err != nil {
+		registry.SetAvailable(false)
+		registry.SetReady(false)
 		return ctrl.Result{}, err
 	}
 
