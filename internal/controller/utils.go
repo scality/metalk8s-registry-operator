@@ -62,6 +62,7 @@ const (
 	TLS_CLIENT_EXTERNAL_CERTS_NAME         = "tls-client-extern-certs"
 	RS_SERVICE_NAME                        = "metalk8s-registry-server"
 	RS_SERVER_PORT                         = 5000
+	RS_METRICS_PORT                        = 5003
 )
 
 // getHash32Name returns a 32-bit hash of the input string - hexadecimal representation
@@ -107,149 +108,69 @@ func (r *RegistryReconciler) ReconcileRNAGenericResources(ctx context.Context, r
 	   * ServiceMonitor
 	   * UnstructuredObjects
 	*/
-	log := logf.FromContext(ctx)
-	var err error
-
-	for _, crd := range r.RNA.CustomResourceDefinitions {
-		err = r.Patch(ctx, crd, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
-		if err != nil {
-			log.V(1).Info("error patching CustomResourceDefinition", "name", crd.Name)
-			return err
-		}
-		// The Patch action updates the struct with additional fields (such as managed fields)
-		// We need to clean these fields
-		utils.CleanResource(crd)
+	// CRDs and Namespaces first: the other objects need them. They are not
+	// owned by the Registry, so deleting it does not remove them.
+	if err := applyManifests(ctx, r, r.RNA.CustomResourceDefinitions); err != nil {
+		return err
 	}
-
-	// If namespace has already been created, don't try to modify it
-	for _, ns := range r.RNA.Namespaces {
-		err = r.Patch(ctx, ns, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
-		if err != nil {
-			log.V(1).Info("error patching Namespace", "name", ns.Name)
-			return err
-		}
-		// The Patch action updates the struct with additional fields (such as managed fields)
-		// We need to clean these fields
-		utils.CleanResource(ns)
+	if err := applyManifests(ctx, r, r.RNA.Namespaces); err != nil {
+		return err
 	}
-
-	for _, cert := range r.RNA.Certificates {
-		cert.SetNamespace(*registry.Spec.Namespace)
-		if err := controllerutil.SetControllerReference(registry, cert, r.Scheme); err != nil {
-			log.V(1).Info("error setting controller reference for Certificate", "name", cert.Name)
-			return err
-		}
-		err = r.Patch(ctx, cert, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
-		if err != nil {
-			log.V(1).Info("error patching Certificate", "name", cert.Name)
-			return err
-		}
-		// The Patch action updates the struct with additional fields (such as managed fields)
-		// We need to clean these fields
-		utils.CleanResource(cert)
+	if err := applyOwnedManifests(ctx, r, registry, r.RNA.Certificates, true); err != nil {
+		return err
 	}
-
 	// NOTE: the node agent webhook has one Service for all registry nodes, so
 	// an NSA admission request can reach the agent of any node, not only the
 	// target node. Read MK8S-582 before adding a check that depends on the host.
-	for _, vwc := range r.RNA.ValidatingWebhookConfigurations {
-		if err := controllerutil.SetControllerReference(registry, vwc, r.Scheme); err != nil {
-			log.V(1).Info("error setting controller reference for ValidatingWebhookConfiguration", "name", vwc.Name)
-			return err
-		}
-		err = r.Patch(ctx, vwc, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
-		if err != nil {
-			log.V(1).Info("error patching ValidatingWebhookConfiguration", "name", vwc.Name)
-			return err
-		}
-		// The Patch action updates the struct with additional fields (such as managed fields)
-		// We need to clean these fields
-		utils.CleanResource(vwc)
-	}
-
-	for _, role := range r.RNA.Roles {
-		role.SetNamespace(*registry.Spec.Namespace)
-		if err := controllerutil.SetControllerReference(registry, role, r.Scheme); err != nil {
-			log.V(1).Info("error setting controller reference for Role", "name", role.Name)
-			return err
-		}
-		err = r.Patch(ctx, role, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
-		if err != nil {
-			log.V(1).Info("error patching Role", "name", role.Name)
-			return err
-		}
-		// The Patch action updates the struct with additional fields (such as managed fields)
-		// We need to clean these fields
-		utils.CleanResource(role)
-	}
-
-	for _, clusterRole := range r.RNA.ClusterRoles {
-		if err := controllerutil.SetControllerReference(registry, clusterRole, r.Scheme); err != nil {
-			log.V(1).Info("error setting controller reference for ClusterRole", "name", clusterRole.Name)
-			return err
-		}
-		err = r.Patch(ctx, clusterRole, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
-		if err != nil {
-			log.V(1).Info("error patching ClusterRole", "name", clusterRole.Name)
-			return err
-		}
-		// The Patch action updates the struct with additional fields (such as managed fields)
-		// We need to clean these fields
-		utils.CleanResource(clusterRole)
-	}
-
-	for _, roleBinding := range r.RNA.RoleBindings {
-		roleBinding.SetNamespace(*registry.Spec.Namespace)
-		if err := controllerutil.SetControllerReference(registry, roleBinding, r.Scheme); err != nil {
-			log.V(1).Info("error setting controller reference for RoleBinding", "name", roleBinding.Name)
-			return err
-		}
-		err = r.Patch(ctx, roleBinding, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
-		if err != nil {
-			log.V(1).Info("error patching RoleBinding", "name", roleBinding.Name)
-			return err
-		}
-		// The Patch action updates the struct with additional fields (such as managed fields)
-		// We need to clean these fields
-		utils.CleanResource(roleBinding)
-	}
-
-	for _, clusterRoleBinding := range r.RNA.ClusterRoleBindings {
-		clusterRoleBinding.SetNamespace(*registry.Spec.Namespace)
-		if err := controllerutil.SetControllerReference(registry, clusterRoleBinding, r.Scheme); err != nil {
-			log.V(1).Info("error setting controller reference for ClusterRoleBinding", "name", clusterRoleBinding.Name)
-			return err
-		}
-		err = r.Patch(ctx, clusterRoleBinding, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
-		if err != nil {
-			log.V(1).Info("error patching ClusterRoleBinding", "name", clusterRoleBinding.Name)
-			return err
-		}
-		// The Patch action updates the struct with additional fields (such as managed fields)
-		// We need to clean these fields
-		utils.CleanResource(clusterRoleBinding)
-	}
-
-	if err = r.reconcileRNAServiceMonitors(ctx, registry); err != nil {
+	if err := applyOwnedManifests(ctx, r, registry, r.RNA.ValidatingWebhookConfigurations, false); err != nil {
 		return err
 	}
-
-	for _, obj := range r.RNA.UnstructuredObjects {
-		obj.SetNamespace(*registry.Spec.Namespace)
-		if err := controllerutil.SetControllerReference(registry, obj, r.Scheme); err != nil {
-			log.V(1).Info("error setting controller reference for UnstructuredObject", "name", obj.GetName())
-			return err
-		}
-		err = r.Patch(ctx, obj, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
-		if err != nil {
-			log.V(1).Info("error patching UnstructuredObject", "name", obj.GetName())
-			return err
-		}
-		// The Patch action updates the struct with additional fields (such as managed fields)
-		// We need to clean these fields
-		utils.CleanResource(obj)
+	if err := applyOwnedManifests(ctx, r, registry, r.RNA.Roles, true); err != nil {
+		return err
 	}
+	if err := applyOwnedManifests(ctx, r, registry, r.RNA.ClusterRoles, false); err != nil {
+		return err
+	}
+	if err := applyOwnedManifests(ctx, r, registry, r.RNA.RoleBindings, true); err != nil {
+		return err
+	}
+	if err := applyOwnedManifests(ctx, r, registry, r.RNA.ClusterRoleBindings, false); err != nil {
+		return err
+	}
+	if err := r.reconcileRNAServiceMonitors(ctx, registry); err != nil {
+		return err
+	}
+	return applyOwnedManifests(ctx, r, registry, r.RNA.UnstructuredObjects, true)
+}
 
+// applyManifests server-side applies a copy of each manifest.
+// The manifests are shared by all reconciles: they are never modified.
+func applyManifests[T client.Object](ctx context.Context, r *RegistryReconciler, manifests []T) error {
+	for _, manifest := range manifests {
+		obj := manifest.DeepCopyObject().(client.Object)
+		if err := r.Patch(ctx, obj, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME)); err != nil {
+			return fmt.Errorf("error patching %T %s: %w", obj, obj.GetName(), err)
+		}
+	}
+	return nil
+}
+
+// applyOwnedManifests server-side applies a copy of each manifest, owned by the
+// Registry and, when namespaced, in the Registry namespace.
+// The manifests are shared by all reconciles: they are never modified.
+func applyOwnedManifests[T client.Object](ctx context.Context, r *RegistryReconciler, registry *metalk8sv1alpha1.Registry, manifests []T, namespaced bool) error {
+	for _, manifest := range manifests {
+		obj := manifest.DeepCopyObject().(client.Object)
+		if namespaced {
+			obj.SetNamespace(*registry.Spec.Namespace)
+		}
+		if err := controllerutil.SetControllerReference(registry, obj, r.Scheme); err != nil {
+			return fmt.Errorf("error setting controller reference on %T %s: %w", obj, obj.GetName(), err)
+		}
+		if err := r.Patch(ctx, obj, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME)); err != nil {
+			return fmt.Errorf("error patching %T %s: %w", obj, obj.GetName(), err)
+		}
+	}
 	return nil
 }
 
@@ -303,6 +224,83 @@ func (r *RegistryReconciler) reconcileRNAServiceMonitors(ctx context.Context, re
 		}
 	}
 	return nil
+}
+
+// reconcileRSGenericResources reconciles the generic resources of the Registry Server structure
+func (r *RegistryReconciler) reconcileRSGenericResources(ctx context.Context, registry *metalk8sv1alpha1.Registry) error {
+	if err := applyOwnedManifests(ctx, r, registry, r.RS.ClusterRoles, false); err != nil {
+		return err
+	}
+	if err := applyOwnedManifests(ctx, r, registry, r.RS.ClusterRoleBindings, false); err != nil {
+		return err
+	}
+	return applyOwnedManifests(ctx, r, registry, r.RS.UnstructuredObjects, true)
+}
+
+func (r *RegistryReconciler) reconcileRSServiceMonitors(ctx context.Context, registry *metalk8sv1alpha1.Registry) error {
+	log := logf.FromContext(ctx)
+
+	watched, err := r.ensureServiceMonitorWatch(ctx)
+	if err != nil {
+		return err
+	}
+	if !watched {
+		if registry.IsMonitoringEnabled() && len(r.RS.ServiceMonitors) > 0 {
+			log.V(1).Info("ServiceMonitor CRD not established, skipping ServiceMonitors")
+		}
+		return nil
+	}
+
+	caSecretName := ""
+	if registry.IsMonitoringEnabled() {
+		_, caSecretName = getRegistryServerCA(ctx, r.Client, *registry.Spec.Namespace, registry.Status.SelectedNodes)
+	}
+
+	if caSecretName == "" {
+		for _, serviceMonitor := range r.RS.ServiceMonitors {
+			obj := &monitoringv1.ServiceMonitor{ObjectMeta: metav1.ObjectMeta{
+				Name:      serviceMonitor.Name,
+				Namespace: *registry.Spec.Namespace,
+			}}
+			if err := client.IgnoreNotFound(r.Delete(ctx, obj)); err != nil {
+				log.V(1).Info("error deleting ServiceMonitor", "name", serviceMonitor.Name)
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, manifest := range r.RS.ServiceMonitors {
+		serviceMonitor := manifest.DeepCopy()
+		serviceMonitor.SetNamespace(*registry.Spec.Namespace)
+		setServiceMonitorCASecret(serviceMonitor, caSecretName)
+		labels := serviceMonitor.GetLabels()
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		maps.Copy(labels, registry.Spec.Monitoring.PrometheusLabels)
+		serviceMonitor.SetLabels(labels)
+		if err := controllerutil.SetControllerReference(registry, serviceMonitor, r.Scheme); err != nil {
+			log.V(1).Info("error setting controller reference for ServiceMonitor", "name", serviceMonitor.Name)
+			return err
+		}
+		err := r.Patch(ctx, serviceMonitor, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
+		if err != nil {
+			log.V(1).Info("error patching ServiceMonitor", "name", serviceMonitor.Name)
+			return err
+		}
+	}
+	return nil
+}
+
+func setServiceMonitorCASecret(serviceMonitor *monitoringv1.ServiceMonitor, secretName string) {
+	for idx := range serviceMonitor.Spec.Endpoints {
+		tlsConfig := serviceMonitor.Spec.Endpoints[idx].TLSConfig
+		if tlsConfig == nil || tlsConfig.CA.Secret == nil {
+			continue
+		}
+		tlsConfig.CA.Secret.Name = secretName
+	}
 }
 
 // ReconcileRNACACertificate reconciles the 1-year self-signed CA that signs the internal node agent certificates.
@@ -401,20 +399,28 @@ func (r *RegistryReconciler) ReconcileRNAExternalClientCACertificate(ctx context
 	return err
 }
 
-// ChangeNamespace changes the namespace of the Registry Node Agent manifests
+// ChangeNamespace changes the namespace in the manifests of the Registry components
 func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace string) {
-	/*
-	   Object type to modify Namespace:
-	   * Namespace
-	   * Certificate
-	   * ValidatingWebhookConfiguration
-	   * RoleBinding
-	   * ClusterRoleBinding
-	   * ServiceMonitor
-	*/
-	r.RNA.Namespaces[0].Name = namespace
+	changeComponentNamespace(r.RNA, namespace)
+	changeComponentNamespace(r.RS, namespace)
+}
 
-	for _, cert := range r.RNA.Certificates {
+// changeComponentNamespace changes the namespace of a Registry component manifests
+func changeComponentNamespace(component *utils.RegistryComponent, namespace string) {
+	/*
+	   Object type to modify Namespace (component using it):
+	   * Namespace (RNA)
+	   * Certificate (RNA)
+	   * ValidatingWebhookConfiguration (RNA)
+	   * RoleBinding (RNA)
+	   * ClusterRoleBinding (RNA, RS)
+	   * ServiceMonitor (RNA, RS)
+	*/
+	for _, ns := range component.Namespaces {
+		ns.Name = namespace
+	}
+
+	for _, cert := range component.Certificates {
 		// We should find at least certificate for webhooks and metrics server
 		dnsNames := make([]string, 0, len(cert.Spec.DNSNames))
 		// Change namespace in DNSNames
@@ -430,7 +436,7 @@ func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace stri
 		cert.Spec.DNSNames = dnsNames
 	}
 
-	for _, vwc := range r.RNA.ValidatingWebhookConfigurations {
+	for _, vwc := range component.ValidatingWebhookConfigurations {
 		// Change namespace in annotations
 		annotations := map[string]string{}
 		for k, v := range vwc.GetAnnotations() {
@@ -456,7 +462,7 @@ func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace stri
 		vwc.Webhooks = webhooks
 	}
 
-	for _, roleBinding := range r.RNA.RoleBindings {
+	for _, roleBinding := range component.RoleBindings {
 		subjects := make([]rbacv1.Subject, 0, len(roleBinding.Subjects))
 		// Change namespace in subjects
 		for _, subject := range roleBinding.Subjects {
@@ -468,7 +474,7 @@ func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace stri
 		roleBinding.Subjects = subjects
 	}
 
-	for _, clusterRoleBinding := range r.RNA.ClusterRoleBindings {
+	for _, clusterRoleBinding := range component.ClusterRoleBindings {
 		subjects := make([]rbacv1.Subject, 0, len(clusterRoleBinding.Subjects))
 		// Change namespace in subjects
 		for _, subject := range clusterRoleBinding.Subjects {
@@ -480,7 +486,7 @@ func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace stri
 		clusterRoleBinding.Subjects = subjects
 	}
 
-	for _, serviceMonitor := range r.RNA.ServiceMonitors {
+	for _, serviceMonitor := range component.ServiceMonitors {
 		endpoints := make([]monitoringv1.Endpoint, 0, len(serviceMonitor.Spec.Endpoints))
 		// Change namespace in TLS server name
 		for _, endpoint := range serviceMonitor.Spec.Endpoints {
@@ -497,6 +503,7 @@ func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace stri
 		}
 		serviceMonitor.Spec.Endpoints = endpoints
 	}
+
 }
 
 type componentSts struct {
@@ -968,8 +975,8 @@ func (r *RegistryReconciler) ReconcileRSStatefulSet(ctx context.Context, registr
 		return err
 	}
 
-	// Set Environment Variables (LOGLEVEL, HTTP_ADDR)
-	registryServerStatefulSet.setRSEnvVariables(registry, nodeIP)
+	// Set Environment Variables (LOGLEVEL, HTTP_ADDR, METRICS_ADDR, REGISTRY_NAME)
+	registryServerStatefulSet.setRSEnvVariables(registry, nodeName, nodeIP)
 
 	return r.Patch(ctx, registryServerStatefulSet.sts, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
 }
@@ -1048,6 +1055,12 @@ func (r *RegistryReconciler) ReconcileRSService(ctx context.Context, registryNam
 				Protocol:   corev1.ProtocolTCP,
 				TargetPort: intstr.FromInt32(RS_SERVER_PORT),
 			},
+			{
+				Name:       "metrics",
+				Port:       RS_METRICS_PORT,
+				Protocol:   corev1.ProtocolTCP,
+				TargetPort: intstr.FromInt32(RS_METRICS_PORT),
+			},
 		}
 		return nil
 	})
@@ -1064,7 +1077,7 @@ func (cpt componentSts) setRSImageTag(registry *metalk8sv1alpha1.Registry) {
 	cpt.sts.Spec.Template.Spec.Containers[0].Image = registry.Spec.Server.Image.GetImage()
 }
 
-func (cpt componentSts) setRSEnvVariables(registry *metalk8sv1alpha1.Registry, nodeIP string) {
+func (cpt componentSts) setRSEnvVariables(registry *metalk8sv1alpha1.Registry, nodeName string, nodeIP string) {
 	environmentMapping := make(map[string]int)
 	for id, env := range cpt.sts.Spec.Template.Spec.Containers[0].Env {
 		environmentMapping[env.Name] = id
@@ -1090,6 +1103,19 @@ func (cpt componentSts) setRSEnvVariables(registry *metalk8sv1alpha1.Registry, n
 		cpt.sts.Spec.Template.Spec.Containers[0].Env = append(cpt.sts.Spec.Template.Spec.Containers[0].Env, httpAddr)
 	} else {
 		cpt.sts.Spec.Template.Spec.Containers[0].Env[idx] = httpAddr
+	}
+
+	for _, env := range []corev1.EnvVar{
+		{Name: "METRICS_ADDR", Value: fmt.Sprintf("%s:%d", nodeIP, RS_METRICS_PORT)},
+		{Name: "METRICS_TLS_CERT_FILE_PATH", Value: "/certs/server/external/tls.crt"},
+		{Name: "METRICS_TLS_KEY_FILE_PATH", Value: "/certs/server/external/tls.key"},
+		{Name: "REGISTRY_NAME", Value: nodeName},
+	} {
+		if idx, exists := environmentMapping[env.Name]; !exists {
+			cpt.sts.Spec.Template.Spec.Containers[0].Env = append(cpt.sts.Spec.Template.Spec.Containers[0].Env, env)
+		} else {
+			cpt.sts.Spec.Template.Spec.Containers[0].Env[idx] = env
+		}
 	}
 }
 
@@ -1167,6 +1193,7 @@ func getSortedNodeNames(nodes []corev1.Node) []string {
 // certificate secrets. All per-node certs share the same issuer/CA.
 // Returns empty strings when none is available yet.
 func getRegistryServerCA(ctx context.Context, c client.Client, registryNamespace string, nodeNames []string) (string, string) {
+	withoutCA := []string{}
 	for _, nodeName := range nodeNames {
 		secret := &corev1.Secret{}
 		secretName := fmt.Sprintf("%s-%s", RS_EXTERNAL_SERVER_CERTIFICATE_PREFIX, safeNodeName(nodeName))
@@ -1182,6 +1209,15 @@ func getRegistryServerCA(ctx context.Context, c client.Client, registryNamespace
 		if ca, ok := secret.Data["ca.crt"]; ok && len(ca) > 0 {
 			return string(ca), secretName
 		}
+		if len(secret.Data["tls.crt"]) > 0 {
+			withoutCA = append(withoutCA, secretName)
+		}
+	}
+	if len(withoutCA) > 0 {
+		logf.FromContext(ctx).Info("registry server certificates have no ca.crt: no ServiceMonitor nor containerd mirror CA "+
+			"can be deployed until the certificate issuer provides its CA", "secrets", withoutCA)
+	} else {
+		logf.FromContext(ctx).V(1).Info("no registry server certificate issued yet")
 	}
 	return "", ""
 }
