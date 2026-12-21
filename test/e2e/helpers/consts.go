@@ -51,6 +51,10 @@ const (
 	// the Registry Node Agent metrics when monitoring is enabled.
 	RNAServiceMonitorName = "metalk8s-registry-node-agent-controller-manager-metrics-monitor"
 
+	// RSServiceMonitorName is the ServiceMonitor the operator deploys for
+	// the Registry Server (static-oci-registry) metrics when monitoring is enabled.
+	RSServiceMonitorName = "metalk8s-registry-server-metrics-monitor"
+
 	// PrometheusReleaseLabel is the `release` label value the e2e Prometheus
 	// (kube-prometheus-stack) requires on the ServiceMonitors it selects.
 	PrometheusReleaseLabel = "kube-prometheus-stack"

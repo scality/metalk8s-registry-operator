@@ -62,6 +62,7 @@ const (
 	TLS_CLIENT_EXTERNAL_CERTS_NAME         = "tls-client-extern-certs"
 	RS_SERVICE_NAME                        = "metalk8s-registry-server"
 	RS_SERVER_PORT                         = 5000
+	RS_METRICS_PORT                        = 5003
 )
 
 // getHash32Name returns a 32-bit hash of the input string - hexadecimal representation
@@ -225,6 +226,83 @@ func (r *RegistryReconciler) reconcileRNAServiceMonitors(ctx context.Context, re
 	return nil
 }
 
+// reconcileRSGenericResources reconciles the generic resources of the Registry Server structure
+func (r *RegistryReconciler) reconcileRSGenericResources(ctx context.Context, registry *metalk8sv1alpha1.Registry) error {
+	if err := applyOwnedManifests(ctx, r, registry, r.RS.ClusterRoles, false); err != nil {
+		return err
+	}
+	if err := applyOwnedManifests(ctx, r, registry, r.RS.ClusterRoleBindings, false); err != nil {
+		return err
+	}
+	return applyOwnedManifests(ctx, r, registry, r.RS.UnstructuredObjects, true)
+}
+
+func (r *RegistryReconciler) reconcileRSServiceMonitors(ctx context.Context, registry *metalk8sv1alpha1.Registry) error {
+	log := logf.FromContext(ctx)
+
+	watched, err := r.ensureServiceMonitorWatch(ctx)
+	if err != nil {
+		return err
+	}
+	if !watched {
+		if registry.IsMonitoringEnabled() && len(r.RS.ServiceMonitors) > 0 {
+			log.V(1).Info("ServiceMonitor CRD not established, skipping ServiceMonitors")
+		}
+		return nil
+	}
+
+	caSecretName := ""
+	if registry.IsMonitoringEnabled() {
+		_, caSecretName = getRegistryServerCA(ctx, r.Client, *registry.Spec.Namespace, registry.Status.SelectedNodes)
+	}
+
+	if caSecretName == "" {
+		for _, serviceMonitor := range r.RS.ServiceMonitors {
+			obj := &monitoringv1.ServiceMonitor{ObjectMeta: metav1.ObjectMeta{
+				Name:      serviceMonitor.Name,
+				Namespace: *registry.Spec.Namespace,
+			}}
+			if err := client.IgnoreNotFound(r.Delete(ctx, obj)); err != nil {
+				log.V(1).Info("error deleting ServiceMonitor", "name", serviceMonitor.Name)
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, manifest := range r.RS.ServiceMonitors {
+		serviceMonitor := manifest.DeepCopy()
+		serviceMonitor.SetNamespace(*registry.Spec.Namespace)
+		setServiceMonitorCASecret(serviceMonitor, caSecretName)
+		labels := serviceMonitor.GetLabels()
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		maps.Copy(labels, registry.Spec.Monitoring.PrometheusLabels)
+		serviceMonitor.SetLabels(labels)
+		if err := controllerutil.SetControllerReference(registry, serviceMonitor, r.Scheme); err != nil {
+			log.V(1).Info("error setting controller reference for ServiceMonitor", "name", serviceMonitor.Name)
+			return err
+		}
+		err := r.Patch(ctx, serviceMonitor, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
+		if err != nil {
+			log.V(1).Info("error patching ServiceMonitor", "name", serviceMonitor.Name)
+			return err
+		}
+	}
+	return nil
+}
+
+func setServiceMonitorCASecret(serviceMonitor *monitoringv1.ServiceMonitor, secretName string) {
+	for idx := range serviceMonitor.Spec.Endpoints {
+		tlsConfig := serviceMonitor.Spec.Endpoints[idx].TLSConfig
+		if tlsConfig == nil || tlsConfig.CA.Secret == nil {
+			continue
+		}
+		tlsConfig.CA.Secret.Name = secretName
+	}
+}
+
 // ReconcileRNACACertificate reconciles the 1-year self-signed CA that signs the internal node agent certificates.
 // The CA keeps its private key on renewal, so leaf certificates signed before the renewal stay valid.
 func (r *RegistryReconciler) ReconcileRNACACertificate(ctx context.Context, registryNamespace string, registry *metalk8sv1alpha1.Registry) error {
@@ -324,18 +402,19 @@ func (r *RegistryReconciler) ReconcileRNAExternalClientCACertificate(ctx context
 // ChangeNamespace changes the namespace in the manifests of the Registry components
 func (r *RegistryReconciler) ChangeNamespace(ctx context.Context, namespace string) {
 	changeComponentNamespace(r.RNA, namespace)
+	changeComponentNamespace(r.RS, namespace)
 }
 
 // changeComponentNamespace changes the namespace of a Registry component manifests
 func changeComponentNamespace(component *utils.RegistryComponent, namespace string) {
 	/*
-	   Object type to modify Namespace:
-	   * Namespace
-	   * Certificate
-	   * ValidatingWebhookConfiguration
-	   * RoleBinding
-	   * ClusterRoleBinding
-	   * ServiceMonitor
+	   Object type to modify Namespace (component using it):
+	   * Namespace (RNA)
+	   * Certificate (RNA)
+	   * ValidatingWebhookConfiguration (RNA)
+	   * RoleBinding (RNA)
+	   * ClusterRoleBinding (RNA, RS)
+	   * ServiceMonitor (RNA, RS)
 	*/
 	for _, ns := range component.Namespaces {
 		ns.Name = namespace
@@ -424,6 +503,7 @@ func changeComponentNamespace(component *utils.RegistryComponent, namespace stri
 		}
 		serviceMonitor.Spec.Endpoints = endpoints
 	}
+
 }
 
 type componentSts struct {
@@ -895,8 +975,8 @@ func (r *RegistryReconciler) ReconcileRSStatefulSet(ctx context.Context, registr
 		return err
 	}
 
-	// Set Environment Variables (LOGLEVEL, HTTP_ADDR)
-	registryServerStatefulSet.setRSEnvVariables(registry, nodeIP)
+	// Set Environment Variables (LOGLEVEL, HTTP_ADDR, METRICS_ADDR, REGISTRY_NAME)
+	registryServerStatefulSet.setRSEnvVariables(registry, nodeName, nodeIP)
 
 	return r.Patch(ctx, registryServerStatefulSet.sts, utils.ApplyPatch, client.ForceOwnership, client.FieldOwner(SSA_FIELD_OWNER_NAME))
 }
@@ -975,6 +1055,12 @@ func (r *RegistryReconciler) ReconcileRSService(ctx context.Context, registryNam
 				Protocol:   corev1.ProtocolTCP,
 				TargetPort: intstr.FromInt32(RS_SERVER_PORT),
 			},
+			{
+				Name:       "metrics",
+				Port:       RS_METRICS_PORT,
+				Protocol:   corev1.ProtocolTCP,
+				TargetPort: intstr.FromInt32(RS_METRICS_PORT),
+			},
 		}
 		return nil
 	})
@@ -991,7 +1077,7 @@ func (cpt componentSts) setRSImageTag(registry *metalk8sv1alpha1.Registry) {
 	cpt.sts.Spec.Template.Spec.Containers[0].Image = registry.Spec.Server.Image.GetImage()
 }
 
-func (cpt componentSts) setRSEnvVariables(registry *metalk8sv1alpha1.Registry, nodeIP string) {
+func (cpt componentSts) setRSEnvVariables(registry *metalk8sv1alpha1.Registry, nodeName string, nodeIP string) {
 	environmentMapping := make(map[string]int)
 	for id, env := range cpt.sts.Spec.Template.Spec.Containers[0].Env {
 		environmentMapping[env.Name] = id
@@ -1017,6 +1103,19 @@ func (cpt componentSts) setRSEnvVariables(registry *metalk8sv1alpha1.Registry, n
 		cpt.sts.Spec.Template.Spec.Containers[0].Env = append(cpt.sts.Spec.Template.Spec.Containers[0].Env, httpAddr)
 	} else {
 		cpt.sts.Spec.Template.Spec.Containers[0].Env[idx] = httpAddr
+	}
+
+	for _, env := range []corev1.EnvVar{
+		{Name: "METRICS_ADDR", Value: fmt.Sprintf("%s:%d", nodeIP, RS_METRICS_PORT)},
+		{Name: "METRICS_TLS_CERT_FILE_PATH", Value: "/certs/server/external/tls.crt"},
+		{Name: "METRICS_TLS_KEY_FILE_PATH", Value: "/certs/server/external/tls.key"},
+		{Name: "REGISTRY_NAME", Value: nodeName},
+	} {
+		if idx, exists := environmentMapping[env.Name]; !exists {
+			cpt.sts.Spec.Template.Spec.Containers[0].Env = append(cpt.sts.Spec.Template.Spec.Containers[0].Env, env)
+		} else {
+			cpt.sts.Spec.Template.Spec.Containers[0].Env[idx] = env
+		}
 	}
 }
 
@@ -1094,6 +1193,7 @@ func getSortedNodeNames(nodes []corev1.Node) []string {
 // certificate secrets. All per-node certs share the same issuer/CA.
 // Returns empty strings when none is available yet.
 func getRegistryServerCA(ctx context.Context, c client.Client, registryNamespace string, nodeNames []string) (string, string) {
+	withoutCA := []string{}
 	for _, nodeName := range nodeNames {
 		secret := &corev1.Secret{}
 		secretName := fmt.Sprintf("%s-%s", RS_EXTERNAL_SERVER_CERTIFICATE_PREFIX, safeNodeName(nodeName))
@@ -1109,6 +1209,15 @@ func getRegistryServerCA(ctx context.Context, c client.Client, registryNamespace
 		if ca, ok := secret.Data["ca.crt"]; ok && len(ca) > 0 {
 			return string(ca), secretName
 		}
+		if len(secret.Data["tls.crt"]) > 0 {
+			withoutCA = append(withoutCA, secretName)
+		}
+	}
+	if len(withoutCA) > 0 {
+		logf.FromContext(ctx).Info("registry server certificates have no ca.crt: no ServiceMonitor nor containerd mirror CA "+
+			"can be deployed until the certificate issuer provides its CA", "secrets", withoutCA)
+	} else {
+		logf.FromContext(ctx).V(1).Info("no registry server certificate issued yet")
 	}
 	return "", ""
 }
