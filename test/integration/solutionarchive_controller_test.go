@@ -135,8 +135,9 @@ var _ = Describe("SolutionArchive Controller", func() {
 		// Wait for the registry resource to be deleted
 		time.Sleep(1 * time.Second)
 
-		By("flushing the registry node agent resources")
+		By("flushing the registry node agent and registry server resources")
 		registryNodeAgent.Flush()
+		registryServer.Flush()
 	})
 
 	Context("When reconciling a new resource without selected nodes on registry", func() {
